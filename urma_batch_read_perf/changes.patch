@@ -1,0 +1,2936 @@
+--- a/README.md
++++ b/README.md
+@@ -28,10 +28,11 @@
+ client 节点                                               target 节点
+ ┌────────────────────────────────┐   TCP 18515 (带外)   ┌──────────────────────────────────────┐
+ │ urma_br_client                 │ ──────────────────▶ │ urma_br_target                       │
+-│  每线程: jetty(JFS depth=q×33) │  ① req/hello/seg表  │  200 GiB 池 = 200 段×1 GiB(THP+mlock) │
+-│         + JFC + 本地注册 buffer │  ② 交换 jetty id    │   每段 urma_register_seg(access=READ)│
+-│  热循环:                       │  ③ 两端 bind_jetty  │   value = xoshiro256**(seed, vidx)   │
+-│   post 33×READ 链 ─────────────┼── URMA RC READ ───▶ │   jetty × 16 (按 client 线程数分配)   │
++│  每线程: N jetty(共享1个JFC)   │  ① req/hello/seg表  │  200 GiB 池 = 200 段×1 GiB(THP+mlock) │
++│   JFS depth=q×33/每jetty       │  ② 交换 jetty id    │   每段 urma_register_seg(access=READ)│
++│   + 本地注册 buffer / NUMA绑核 │  ③ 两端 bind_jetty  │   value = xoshiro256**(seed, vidx)   │
++│  热循环:                       │                     │   jetty × TARGET_JETTYS               │
++│   post 33×READ 链 ─────────────┼── URMA RC READ ───▶ │   target jfc 可按组共享              │
+ │   poll_jfc(≤16 CR)             │ ◀── 数据 33×2 KiB ──│                                      │
+ │   批时延 = CR 时刻 - post 时刻  │  ④ R/B/E 命令       │                                      │
+ └────────────────────────────────└────────────────────└──────────────────────────────────────┘
+@@ -143,13 +144,18 @@
+ | `POOL_SIZE` | perf.env(target) | 空 | 直接指定池总长度（K/M/G），按 `SEGS` 均分；空 = `SEGS` × `SEG_SIZE` |
+ | `FILL_MODE` | perf.env(target) | full | `full` 全量随机（可校验）/ `touch` 每页写 1 字节（快，内容非随机）/ `none` 不触碰（最快） |
+ | `HUGEPAGE` | perf.env(target) | thp | none(4K) / thp / 2m / 1g；2m/1g 需预留 hugetlb |
+-| `NUMA_POLICY` | perf.env(target) | default | 双路机器建议 `interleave`，或 `node:N` 绑节点 |
++| `NUMA_POLICY` | perf.env(target) | default | `default` / `interleave` / `node:N` / `local`；`local` 按节点绑核+本地分配，填充后打印页分布 |
+ | `FILL_THREADS` | perf.env(target) | 32 | 填充线程数；填充吞吐打印在日志 |
++| `FILL_CPUS` | perf.env(target) | 空 | 显式指定填充线程 CPU 列表，如 `"0-15,32-47"`；自动绑核（不依赖拓扑是否可见） |
+ | `TARGET_SEED` | perf.env(target) | 0(随机) | 固定值可复现数据集；seed 随 hello 下发给 client |
+ | `LOCK_MEM` / `NON_PIN` | perf.env(target) | 1 / 0 | mlock 驻留；non_pin 需设备 `feature.non_pin` |
+-| `TARGET_JETTYS` | perf.env(target) | 16 | 必须 ≥ client `THREADS` |
+-| `THREADS` (`-T`) | perf.env(client) | 8 | 工作线程，每线程独立 jetty/JFC/TP；线程 i ↔ target jetty i |
+-| `QP_DEPTH` (`-q`) | perf.env(client) | 8 | 每线程在途批数；**JFS depth = QP_DEPTH × 33** |
++| `TARGET_JETTYS` | perf.env(target) | 16 | 必须 ≥ client `THREADS × JETTYS_PER_THREAD` |
++| `TARGET_JETTYS_PER_JFC` | perf.env(target) | 0 | 每 N 个 jetty 共享一组 jfce/jfc/jfr；0 = 全部共享一个 JFC，1 = 每个 jetty 独立 |
++| `THREADS` (`-T`) | perf.env(client) | 8 | poll worker 数；总 jetty 数 = `THREADS × JETTYS_PER_THREAD` |
++| `JETTYS_PER_THREAD` | perf.env(client) | 1 | 每线程 jetty 数；每 jetty 独立在途预算与保序完成核算 |
++| `SHARE_JFC` | perf.env(client) | 1 | 1 = 同线程 jetty 共享一个 JFC；0 = 每 jetty 独立 JFC |
++| `CLIENT_NUMA` | perf.env(client) | off | `off` / `interleave` / `auto`；`auto` 需配 `CPUS`，绑核后按 CPU 所属节点绑内存，再创建 jetty/注册 buffer |
++| `QP_DEPTH` (`-q`) | perf.env(client) | 8 | 每线程**且每 jetty**在途批数；**JFS depth = QP_DEPTH × 33** |
+ | `CQ_MOD` (`-Q`) | perf.env(client) | 33 | 每 N 个 WR 一个 CR，须整除 33（33/11/3/1）；33 = 每批 1 个 CR，最低开销 |
+ | `WARMUP` / `DURATION` | perf.env(client) | 10 / 60 | 预热不计入；测量窗口内的完成才计入统计 |
+ | `TARGET_QPS` (`-R`) | perf.env(client) | 0 | 0 = 闭环（尽力）；>0 = 开环按总速率定速 |
+@@ -172,7 +178,7 @@
+ 1. **保序完成**：方案依赖 udma 默认保序完成；不要设置 `outorder_comp`，也不要用 `--lock-free` 除非确认仍保序。
+ 2. **RC 建链**：client 与 target 各自 `bind_jetty`；client 异常退出（kill -9、崩溃）后 target 侧 TP 可能进入错误态，
+    建议 `./run_target.sh stop && start` 再继续；正常结束（进程退出关闭 TCP）时 target 自动 unbind 并可服务下一个 client。
+-3. **线程数** ≤ `TARGET_JETTYS`；JFS depth ≤ 设备 `max_jfs_depth`（启动时检查并报错）。
++3. **`THREADS × JETTYS_PER_THREAD` ≤ `TARGET_JETTYS`**；JFS depth ≤ 设备 `max_jfs_depth`（启动时检查并报错）。共享 JFC 时其深度按组内 jetty 数放大，驱动会对超过 `max_jfc_depth` 的情况告警并截断。
+ 4. **target 内存**：200 GiB 全部驻留（mlock + 填充触碰），需 `MemAvailable ≥ 210 GiB`；若 mlock 失败会告警，
+    务必确保无 swap 或 mlock 成功，否则 value 可能被换出影响时延。
+ 5. **bond 设备**（`bonding_dev_x`）：一条 WR 链走同一路径，33 ≤ 256 上限；可用多线程哈希到不同路径。
+--- a/SERVER_SETUP.md
++++ b/SERVER_SETUP.md
+@@ -63,10 +63,12 @@
+ SEG_SIZE=1G
+ VALUE_SIZE=2048
+ HUGEPAGE=thp                  # none | thp | 2m | 1g
+-NUMA_POLICY=interleave        # default | interleave | node:N
++NUMA_POLICY=interleave        # default | interleave | node:N | local（按节点绑核并本地填充）
+ FILL_THREADS=32
++FILL_CPUS=                    # 例如 "0-15,32-47"；显式绑核，等价于开启 NUMA-aware 填充
+ TARGET_SEED=0                 # 0 = 随机（日志会打印）；固定值可复现
+-TARGET_JETTYS=16              # >= client 的 THREADS
++TARGET_JETTYS=16              # >= client 的 THREADS x JETTYS_PER_THREAD
++TARGET_JETTYS_PER_JFC=0       # 0 = 所有 jetty 共享一个 JFC；1 = 每个 jetty 独立；N = 每 N 个一组
+ TARGET_JFS_DEPTH=264
+ LOCK_MEM=1
+ NON_PIN=0
+@@ -96,16 +98,20 @@
+ TARGET_JETTYS=16              # 与实际 target 保持一致
+ 
+ # ---- 负载 ----
+-THREADS=8                     # 每线程一个 jetty，JFS depth = QP_DEPTH x 33
+-QP_DEPTH=8
++THREADS=8                     # poll worker 数
++JETTYS_PER_THREAD=1           # 每线程 jetty 数；总 jetty = THREADS x JETTYS_PER_THREAD
++SHARE_JFC=1                   # 1 = 同线程 jetty 共享 JFC；0 = 每 jetty 独立 JFC
++CLIENT_NUMA=off               # off | interleave | auto；auto 需同时设置 CPUS
++QP_DEPTH=8                    # 每线程且每 jetty 在途批数；JFS depth = QP_DEPTH x 33
+ CQ_MOD=33                     # 33 | 11 | 3 | 1，必须整除 33
+ WARMUP=10
+ DURATION=60
+ TARGET_QPS=0                  # 0 = 闭环；>0 = 开环定速（batches/s）
+ HOT_SEGS=200                  # 工作集 = HOT_SEGS x SEG_SIZE
+-CPUS=                         # 例如 "0-7" 或 "0-3,32-35"
++CPUS=                         # 例如 "0-7" 或 "0-3,32-35"；配合 CLIENT_NUMA=auto 实现绑核+绑内存
+ VERIFY=64
+ MAX_SAMPLES=20000000
++SWEEP_JETTYS_PER_THREAD="1"
+ SWEEP_THREADS="1 2 4 8 16"
+ SWEEP_QP_DEPTH="1 2 4 8"
+ SWEEP_DURATION=30
+@@ -152,11 +158,15 @@
+ SEGS=200
+ SEG_SIZE=1G
+ TARGET_JETTYS=16
++TARGET_JETTYS_PER_JFC=0
+ FILL_THREADS=32
+ NUMA_POLICY=interleave
+ 
+ # ---- client ----
+ THREADS=8
++JETTYS_PER_THREAD=1
++SHARE_JFC=1
++CLIENT_NUMA=off
+ QP_DEPTH=8
+ CQ_MOD=33
+ WARMUP=10
+@@ -192,9 +202,13 @@
+ SEGS=4
+ SEG_SIZE=2M
+ TARGET_JETTYS=4
++TARGET_JETTYS_PER_JFC=0
+ FILL_THREADS=4
+ HUGEPAGE=none
+ THREADS=2
++JETTYS_PER_THREAD=2
++SHARE_JFC=1
++CLIENT_NUMA=off
+ QP_DEPTH=4
+ CQ_MOD=33
+ WARMUP=1
+@@ -235,7 +249,11 @@
+ HUGEPAGE=thp
+ NUMA_POLICY=interleave
+ TARGET_JETTYS=16
++TARGET_JETTYS_PER_JFC=0
+ THREADS=8
++JETTYS_PER_THREAD=1
++SHARE_JFC=1
++CLIENT_NUMA=off
+ QP_DEPTH=8
+ HOT_SEGS=200
+ WARMUP=5
+@@ -288,10 +306,12 @@
+ | `POOL_SIZE` | 空 | 池总长度 K/M/G，按 `SEGS` 均分每段；空 = `SEGS` × `SEG_SIZE`。设 `16G` 即 16 GiB 总池 |
+ | `FILL_MODE` | full | `full` 全量随机（可校验）/ `touch` 每页写一个字节（快，内容非随机）/ `none` 完全不触碰（最快） |
+ | `HUGEPAGE` | thp | `none`(4K) / `thp` / `2m` / `1g`；后两者需预留 hugetlb |
+-| `NUMA_POLICY` | default | 双路建议 `interleave`，或 `node:N` |
++| `NUMA_POLICY` | default | `default` / `interleave` / `node:N` / `local`；`local` = 填充线程按节点绑核、各节点本地分配，并打印页分布 |
+ | `FILL_THREADS` | 32 | 并行填充线程数 |
++| `FILL_CPUS` | 空 | 填充线程 CPU 列表，如 `"0-15,32-47"`；显式绑核，拓扑不可见时仍生效 |
+ | `TARGET_SEED` | 0 | 0 = 随机并在日志打印；固定值可复现数据集 |
+-| `TARGET_JETTYS` / `TARGET_JFS_DEPTH` | 16 / 264 | 预建 jetty 数量（≥ client 线程数）与响应侧深度 |
++| `TARGET_JETTYS` / `TARGET_JFS_DEPTH` | 16 / 264 | 预建 jetty 数量（≥ client `THREADS × JETTYS_PER_THREAD`）与响应侧深度 |
++| `TARGET_JETTYS_PER_JFC` | 0 | 每 N 个 jetty 共享一组 JFC；0 = 全部共享一个，1 = 每 jetty 独立 |
+ | `LOCK_MEM` / `NON_PIN` / `FORCE` | 1 / 0 / 0 | 是否 mlock / 非 pin 注册 / 内存不足时仍启动 |
+ 
+ ### 4.4 client 节点（负载）
+@@ -299,8 +319,11 @@
+ | 参数 | 默认 | 说明 |
+ |---|---|---|
+ | `TARGET_IP` | 192.168.1.10 | target 带外 IPv4，必改 |
+-| `THREADS` | 8 | 线程数，每线程一个 jetty；不能超过 `TARGET_JETTYS` |
+-| `QP_DEPTH` | 8 | 每线程在途批数；JFS depth = `QP_DEPTH` × 33 |
++| `THREADS` | 8 | poll worker 数 |
++| `JETTYS_PER_THREAD` | 1 | 每线程 jetty 数；总 jetty = `THREADS × JETTYS_PER_THREAD`，不能超过 `TARGET_JETTYS` |
++| `SHARE_JFC` | 1 | 1 = 同线程 jetty 共享一个 JFC；0 = 每 jetty 独立 JFC |
++| `CLIENT_NUMA` | off | `off` / `interleave` / `auto`；`auto` 按 `CPUS` 所属节点绑内存，并在 worker 线程内建 jetty/注册 buffer |
++| `QP_DEPTH` | 8 | 每线程且每 jetty 在途批数；JFS depth = `QP_DEPTH` × 33 |
+ | `CQ_MOD` | 33 | 每 N 个 WR 一个完成记录，必须整除 33；33 = 每批 1 个 CR |
+ | `WARMUP` / `DURATION` | 10 / 60 | 预热与测量秒数 |
+ | `TARGET_QPS` | 0 | 0 = 闭环尽力；>0 = 开环定速 batches/s |
+@@ -308,7 +331,7 @@
+ | `CPUS` | 空 | 绑核，如 `"0-7"` / `"0-3,32-35"` |
+ | `VERIFY` | 64 | 测后回读比对 value 个数，0 = 跳过；测前每线程另比对 16 个 |
+ | `MAX_SAMPLES` | 20000000 | 分位数样本上限，超出自动抽样压缩 |
+-| `SWEEP_THREADS` / `SWEEP_QP_DEPTH` | 8 / 1 2 4 8 16 32 | `sweep` 的矩阵维度 |
++| `SWEEP_JETTYS_PER_THREAD` / `SWEEP_THREADS` / `SWEEP_QP_DEPTH` | 1 / 8 / 1 2 4 8 16 32 | `sweep` 的三维矩阵 |
+ | `SWEEP_WARMUP` / `SWEEP_DURATION` | 5 / 30 | 每个矩阵点的预热/测量秒数 |
+ 
+ ---
+@@ -319,7 +342,7 @@
+ |---|---|
+ | `logs/auto_<时间>.log` | 本次自动运行的完整步骤日志（含每条实际命令） |
+ | `logs/target.log` | target 初始化进度、seed、`TARGET_READY`、绑定与断链信息 |
+-| `results/summary.csv` | 每次运行一行：配置 + QPS + 带宽 + avg/p50/p95/p99/p99.9/max 时延 + errors |
++| `results/summary.csv` | 每次运行一行：配置（含 jettys_per_thread/share_jfc/numa）+ QPS + 带宽 + avg/p50/p95/p99/p99.9/max 时延 + errors |
+ | `results/<时间>_<tag>.log` | 单次 client 运行的完整输出 |
+ | `results/<时间>_<tag>_ts.csv` | 逐秒 QPS / 平均时延 |
+ 
+--- a/auto_perf.sh
++++ b/auto_perf.sh
+@@ -59,10 +59,10 @@
+ # run_target.sh / run_client.sh source perf.env again: export the resolved values
+ # so their ": ${VAR=default}" lines keep our configuration instead of resetting it.
+ export DEV_NAME EID_INDEX TRANS_MODE TP_TYPE PRIORITY PORT TARGET_IP
+-export SEGS SEG_SIZE POOL_SIZE FILL_MODE VALUE_SIZE HUGEPAGE NUMA_POLICY FILL_THREADS TARGET_SEED
+-export TARGET_JETTYS TARGET_JFS_DEPTH LOCK_MEM NON_PIN FORCE
+-export THREADS QP_DEPTH CQ_MOD WARMUP DURATION TARGET_QPS HOT_SEGS CPUS VERIFY MAX_SAMPLES EXTRA_ARGS
+-export SWEEP_THREADS SWEEP_QP_DEPTH SWEEP_DURATION SWEEP_WARMUP
++export SEGS SEG_SIZE POOL_SIZE FILL_MODE VALUE_SIZE HUGEPAGE NUMA_POLICY FILL_THREADS FILL_CPUS TARGET_SEED
++export TARGET_JETTYS TARGET_JETTYS_PER_JFC TARGET_JFS_DEPTH LOCK_MEM NON_PIN FORCE
++export THREADS JETTYS_PER_THREAD SHARE_JFC CLIENT_NUMA QP_DEPTH CQ_MOD WARMUP DURATION TARGET_QPS HOT_SEGS CPUS VERIFY MAX_SAMPLES EXTRA_ARGS
++export SWEEP_JETTYS_PER_THREAD SWEEP_THREADS SWEEP_QP_DEPTH SWEEP_DURATION SWEEP_WARMUP
+ export RESULT_DIR LOG_DIR TARGET_LOG PID_FILE
+ mkdir -p "$LOG_DIR" "$RESULT_DIR"
+ AUTO_LOG="$LOG_DIR/auto_${STAMP}.log"
+@@ -143,7 +143,7 @@
+ fi
+ 
+ REMOTE_VARS=(DEV_NAME EID_INDEX TRANS_MODE TP_TYPE PRIORITY PORT SEGS SEG_SIZE POOL_SIZE FILL_MODE VALUE_SIZE
+-             HUGEPAGE NUMA_POLICY FILL_THREADS TARGET_SEED TARGET_JETTYS TARGET_JFS_DEPTH
++             HUGEPAGE NUMA_POLICY FILL_THREADS FILL_CPUS TARGET_SEED TARGET_JETTYS TARGET_JETTYS_PER_JFC TARGET_JFS_DEPTH
+              LOCK_MEM NON_PIN FORCE TARGET_IP RESULT_DIR LOG_DIR TARGET_LOG PID_FILE
+              URMA_INC LD_LIBRARY_PATH)
+ REMOTE_ENV=()
+--- a/perf.env
++++ b/perf.env
+@@ -23,18 +23,24 @@
+                                    # none  = no write at all (fastest, pages stay shared/zero)
+ : "${VALUE_SIZE=2048}"             # bytes per value (fixed by the requirement)
+ : "${HUGEPAGE=thp}"                # none | thp | 2m | 1g  (2m/1g need a reserved hugetlb pool)
+-: "${NUMA_POLICY=default}"         # default | interleave | node:N   (interleave for a 2-socket target)
++: "${NUMA_POLICY=default}"         # default | interleave | node:N | local
++                                   # local: pin fill threads per NUMA node, each node first-touches its own slice
+ : "${FILL_THREADS=32}"             # threads generating the random data
++: "${FILL_CPUS=}"                  # explicit CPU list for fill threads, e.g. "0-15,32-47"; implies NUMA-aware fill
+ : "${TARGET_SEED=0}"               # 0 = random seed (printed in the log); fixed value = reproducible pool
+-: "${TARGET_JETTYS=16}"            # pre-created jettys, must be >= THREADS
++: "${TARGET_JETTYS=16}"            # pre-created jettys, must be >= THREADS x JETTYS_PER_THREAD
++: "${TARGET_JETTYS_PER_JFC=0}"     # jettys sharing one jfce/jfc/jfr; 0 = all jettys share ONE JFC, 1 = private JFC
+ : "${TARGET_JFS_DEPTH=264}"        # JFS depth of the target-side jettys (responder side, not on the read path)
+ : "${LOCK_MEM=1}"                  # 1 = mlock() the pool so values are never swapped out
+ : "${NON_PIN=0}"                   # 1 = register with the non-pinned flag (device must report feature non_pin)
+ : "${FORCE=0}"                     # 1 = start even if MemAvailable < pool + 5%
+ 
+ # ---------------------------------------------------------------- client: load shape
+-: "${THREADS=8}"                   # worker threads, one jetty (JFS/JFC/TP) each
+-: "${QP_DEPTH=8}"                  # max in-flight batches per thread, JFS depth = QP_DEPTH x 33
++: "${THREADS=8}"                   # worker threads (poll loops)
++: "${JETTYS_PER_THREAD=1}"         # jettys driven by one worker; total jettys = THREADS x JETTYS_PER_THREAD
++: "${SHARE_JFC=1}"                 # 1 = the jettys of one worker share one jfce/jfc/jfr; 0 = private JFC per jetty
++: "${CLIENT_NUMA=off}"             # off | auto | interleave; auto needs CPUS and binds memory to each cpu's node
++: "${QP_DEPTH=8}"                  # max in-flight batches per thread AND per jetty, JFS depth = QP_DEPTH x 33
+ : "${CQ_MOD=33}"                   # one completion record per CQ_MOD WRs: 33 | 11 | 3 | 1
+ : "${WARMUP=10}"                   # warm-up seconds, excluded from statistics
+ : "${DURATION=60}"                 # measurement window in seconds
+@@ -47,6 +53,7 @@
+ 
+ # ---------------------------------------------------------------- sweep (run_client.sh sweep)
+ : "${SWEEP_THREADS=8}"                   # space separated list
++: "${SWEEP_JETTYS_PER_THREAD=1}"         # space separated list, e.g. "1 2 4" (needs TARGET_JETTYS >= THREADS x N)
+ : "${SWEEP_QP_DEPTH=1 2 4 8 16 32}"      # space separated list
+ : "${SWEEP_DURATION=30}"                 # seconds per point
+ : "${SWEEP_WARMUP=5}"
+--- a/quickstart.sh
++++ b/quickstart.sh
+@@ -44,9 +44,11 @@
+ HUGEPAGE=${HUGEPAGE:-thp}
+ NUMA_POLICY=${NUMA_POLICY:-interleave}
+ FILL_THREADS=${FILL_THREADS:-32}
++FILL_CPUS=${FILL_CPUS:-}
+ VALUE_SIZE=${VALUE_SIZE:-2048}
+ TARGET_SEED=${TARGET_SEED:-0}
+ TARGET_JETTYS=${TARGET_JETTYS:-16}
++TARGET_JETTYS_PER_JFC=${TARGET_JETTYS_PER_JFC:-0}
+ TARGET_JFS_DEPTH=${TARGET_JFS_DEPTH:-264}
+ NON_PIN=${NON_PIN:-0}
+ FORCE=${FORCE:-0}
+@@ -55,6 +57,9 @@
+ 
+ # -------------------------------------------------------------- client load
+ THREADS=${THREADS:-8}
++JETTYS_PER_THREAD=${JETTYS_PER_THREAD:-1}
++SHARE_JFC=${SHARE_JFC:-1}
++CLIENT_NUMA=${CLIENT_NUMA:-off}
+ QP_DEPTH=${QP_DEPTH:-8}
+ CQ_MOD=${CQ_MOD:-33}
+ WARMUP=${WARMUP:-5}
+@@ -107,8 +112,10 @@
+ HUGEPAGE=$HUGEPAGE
+ NUMA_POLICY=$NUMA_POLICY
+ FILL_THREADS=$FILL_THREADS
++FILL_CPUS=$FILL_CPUS
+ TARGET_SEED=$TARGET_SEED
+ TARGET_JETTYS=$TARGET_JETTYS
++TARGET_JETTYS_PER_JFC=$TARGET_JETTYS_PER_JFC
+ TARGET_JFS_DEPTH=$TARGET_JFS_DEPTH
+ NON_PIN=$NON_PIN
+ FORCE=$FORCE
+@@ -134,6 +141,9 @@
+ 
+ # ---- load ----
+ THREADS=$THREADS
++JETTYS_PER_THREAD=$JETTYS_PER_THREAD
++SHARE_JFC=$SHARE_JFC
++CLIENT_NUMA=$CLIENT_NUMA
+ QP_DEPTH=$QP_DEPTH
+ CQ_MOD=$CQ_MOD
+ WARMUP=$WARMUP
+@@ -177,8 +187,10 @@
+ HUGEPAGE=$HUGEPAGE
+ NUMA_POLICY=$NUMA_POLICY
+ FILL_THREADS=$FILL_THREADS
++FILL_CPUS=$FILL_CPUS
+ TARGET_SEED=$TARGET_SEED
+ TARGET_JETTYS=$TARGET_JETTYS
++TARGET_JETTYS_PER_JFC=$TARGET_JETTYS_PER_JFC
+ TARGET_JFS_DEPTH=$TARGET_JFS_DEPTH
+ NON_PIN=$NON_PIN
+ FORCE=$FORCE
+@@ -212,9 +224,13 @@
+ SEGS=4
+ SEG_SIZE=2M
+ TARGET_JETTYS=4
++TARGET_JETTYS_PER_JFC=0
+ FILL_THREADS=4
+ HUGEPAGE=none
+ THREADS=2
++JETTYS_PER_THREAD=2
++SHARE_JFC=1
++CLIENT_NUMA=off
+ QP_DEPTH=4
+ CQ_MOD=33
+ WARMUP=1
+--- a/run_client.sh
++++ b/run_client.sh
+@@ -4,7 +4,7 @@
+ #   ./run_client.sh check    environment pre-flight + reachability of the target
+ #   ./run_client.sh build    make (URMA_INC=... to point at the urma headers)
+ #   ./run_client.sh run      one run with the parameters of perf.env (or overrides)
+-#   ./run_client.sh sweep    THREADS x QP_DEPTH matrix (SWEEP_* in perf.env), one CSV row per point
++#   ./run_client.sh sweep    JETTYS_PER_THREAD x THREADS x QP_DEPTH matrix (SWEEP_* in perf.env), one CSV row per point
+ #   ./run_client.sh report   pretty-print results/summary.csv
+ #   ./run_client.sh smoke    5-second functional check (1 thread, 1 in-flight batch) before real runs
+ #
+@@ -25,8 +25,9 @@
+ # compose the urma_br_client command line from the current THREADS/QP_DEPTH/... variables
+ make_args()
+ {
+-    client_args=(-S "$TARGET_IP" -p "$PORT" -T "$THREADS" -q "$QP_DEPTH" -Q "$CQ_MOD" -H "$HOT_SEGS" -w "$WARMUP"
+-        -D "$DURATION" --verify "$VERIFY" --max-samples "$MAX_SAMPLES")
++    client_args=(-S "$TARGET_IP" -p "$PORT" -T "$THREADS" --jettys-per-thread "$JETTYS_PER_THREAD"
++        -q "$QP_DEPTH" -Q "$CQ_MOD" -H "$HOT_SEGS" -w "$WARMUP"
++        -D "$DURATION" --verify "$VERIFY" --max-samples "$MAX_SAMPLES" --numa "$CLIENT_NUMA")
+     [ -n "$DEV_NAME" ] && client_args+=(-d "$DEV_NAME")
+     [ -n "$EID_INDEX" ] && client_args+=(-i "$EID_INDEX")
+     [ -n "$TRANS_MODE" ] && client_args+=(-m "$TRANS_MODE")
+@@ -34,6 +35,7 @@
+     [ -n "$PRIORITY" ] && client_args+=(-O "$PRIORITY")
+     [ "$TARGET_QPS" != "0" ] && client_args+=(-R "$TARGET_QPS")
+     [ -n "$CPUS" ] && client_args+=(--cpus "$CPUS")
++    [ "$SHARE_JFC" = "0" ] && client_args+=(--no-share-jfc)
+     # shellcheck disable=SC2206
+     [ -n "$EXTRA_ARGS" ] && client_args+=($EXTRA_ARGS)
+ }
+@@ -51,8 +53,9 @@
+         if urma_admin show 2>/dev/null | grep -qw -- "$DEV_NAME"; then echo "ok   device $DEV_NAME"; else echo "WARN device $DEV_NAME not listed by urma_admin show"; rc=1; fi
+     fi
+     echo "cpus on the client: $(nproc)"
+-    if [ "$THREADS" -gt "$TARGET_JETTYS" ]; then
+-        echo "FAIL THREADS=$THREADS > TARGET_JETTYS=$TARGET_JETTYS: restart the target with more jettys"; rc=1
++    local need_jettys=$((THREADS * JETTYS_PER_THREAD))
++    if [ "$need_jettys" -gt "$TARGET_JETTYS" ]; then
++        echo "FAIL THREADS x JETTYS_PER_THREAD=$need_jettys > TARGET_JETTYS=$TARGET_JETTYS: restart the target with more jettys"; rc=1
+     fi
+     if (exec 3<>"/dev/tcp/$TARGET_IP/$PORT") 2>/dev/null; then
+         exec 3>&- 3<&-
+@@ -91,12 +94,14 @@
+ 
+ cmd_sweep()
+ {
+-    local fails=0 t q
+-    for t in $SWEEP_THREADS; do
+-        for q in $SWEEP_QP_DEPTH; do
+-            THREADS=$t QP_DEPTH=$q WARMUP=$SWEEP_WARMUP DURATION=$SWEEP_DURATION
+-            make_args
+-            one_run "sweep_T${t}_q${q}_Q${CQ_MOD}" || fails=$((fails + 1))
++    local fails=0 j t q
++    for j in $SWEEP_JETTYS_PER_THREAD; do
++        for t in $SWEEP_THREADS; do
++            for q in $SWEEP_QP_DEPTH; do
++                JETTYS_PER_THREAD=$j THREADS=$t QP_DEPTH=$q WARMUP=$SWEEP_WARMUP DURATION=$SWEEP_DURATION
++                make_args
++                one_run "sweep_j${j}_T${t}_q${q}_Q${CQ_MOD}" || fails=$((fails + 1))
++            done
+         done
+     done
+     echo "sweep finished, $fails failed point(s); report: ./run_client.sh report"
+@@ -109,8 +114,8 @@
+     echo "QPS = batches/s, 1 batch = 33 values x $VALUE_SIZE B = $((33 * VALUE_SIZE)) B; latency per batch"
+     awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+     {
+-        printf "%3s thr x %3s qd  cq%-2s hot%-3s %4ss  QPS %10.0f  %7.2f Gbit/s  avg %8.2f us  p50 %8.2f  p95 %8.2f  p99 %8.2f  p99.9 %8.2f  max %9.2f us  err %s\n", \
+-            $col["threads"], $col["qp_depth"], $col["cq_mod"], $col["hot_segs"], $col["duration_s"], $col["qps"], $col["gbps"], \
++        printf "%3s thr x %2s jet, %3s qd  share_jfc %-3s numa %-10s cq%-2s hot%-3s %4ss  QPS %10.0f  %7.2f Gbit/s  avg %8.2f us  p50 %8.2f  p95 %8.2f  p99 %8.2f  p99.9 %8.2f  max %9.2f us  err %s\n", \
++            $col["threads"], $col["jettys_per_thread"], $col["qp_depth"], $col["share_jfc"], $col["numa"], $col["cq_mod"], $col["hot_segs"], $col["duration_s"], $col["qps"], $col["gbps"], \
+             $col["avg_us"], $col["p50_us"], $col["p95_us"], $col["p99_us"], $col["p999_us"], $col["max_us"], $col["errors"]
+     }' "$CSV"
+ }
+@@ -118,9 +123,9 @@
+ case "${1:-}" in
+     check) cmd_check ;;
+     build) cmd_build ;;
+-    run) make_args; one_run "T${THREADS}_q${QP_DEPTH}_Q${CQ_MOD}_H${HOT_SEGS}" ;;
++    run) make_args; one_run "T${THREADS}_j${JETTYS_PER_THREAD}_q${QP_DEPTH}_Q${CQ_MOD}_H${HOT_SEGS}" ;;
+     smoke)
+-        THREADS=1 QP_DEPTH=1 CQ_MOD=33 WARMUP=0 DURATION=5 VERIFY=16
++        THREADS=1 JETTYS_PER_THREAD=1 SHARE_JFC=1 CLIENT_NUMA=off QP_DEPTH=1 CQ_MOD=33 WARMUP=0 DURATION=5 VERIFY=16
+         make_args
+         one_run smoke
+         ;;
+--- a/run_target.sh
++++ b/run_target.sh
+@@ -27,8 +27,9 @@
+ 
+ target_args=("${common_args[@]}" -n "$SEGS" -g "$SEG_SIZE" -s "$VALUE_SIZE" --seed "$TARGET_SEED" --hugepage "$HUGEPAGE"
+     --numa "$NUMA_POLICY" --fill-mode "$FILL_MODE" --fill-threads "$FILL_THREADS"
+-    -j "$TARGET_JETTYS" -T "$TARGET_JFS_DEPTH")
++    -j "$TARGET_JETTYS" --jettys-per-jfc "$TARGET_JETTYS_PER_JFC" -T "$TARGET_JFS_DEPTH")
+ [ -n "$POOL_SIZE" ] && target_args+=(--pool-size "$POOL_SIZE")
++[ -n "$FILL_CPUS" ] && target_args+=(--fill-cpus "$FILL_CPUS")
+ [ "$LOCK_MEM" = "1" ] || target_args+=(--no-mlock)
+ [ "$NON_PIN" = "1" ] && target_args+=(--non-pin)
+ [ "$FORCE" = "1" ] && target_args+=(--force)
+--- a/src/br_urma.c
++++ b/src/br_urma.c
+@@ -144,41 +144,39 @@
+     }
+ }
+ 
+-int br_jetty_create(const br_dev_t *d, br_jetty_t *j, uint32_t jfs_depth, uint32_t jfc_depth, uint32_t jfr_depth,
+-                    bool lock_free)
++int br_grp_open(const br_dev_t *d, br_jetty_grp_t *g, uint32_t jfc_depth, uint32_t jfr_depth)
+ {
+     const urma_device_cap_t *cap = &d->attr.dev_cap;
+     urma_token_t token = { .token = BR_TOKEN };
+     urma_jfc_cfg_t jfc_cfg;
+     urma_jfr_cfg_t jfr_cfg;
+-    urma_jfs_cfg_t jfs_cfg;
+-    urma_jetty_cfg_t jetty_cfg;
+-
+-    (void)memset(j, 0, sizeof(*j));
+-    if (jfs_depth == 0 || jfs_depth > cap->max_jfs_depth) {
+-        LOGE("jfs_depth %u out of range (1..%u)", jfs_depth, cap->max_jfs_depth);
+-        return -1;
+-    }
++
++    (void)memset(g, 0, sizeof(*g));
+     if (jfc_depth == 0) {
+         jfc_depth = 64;
+     }
+     if (jfc_depth > cap->max_jfc_depth) {
++        LOGW("jfc_depth %u exceeds max_jfc_depth %u, clamped: lower the number of jettys sharing this JFC",
++             jfc_depth, cap->max_jfc_depth);
+         jfc_depth = cap->max_jfc_depth;
+     }
+     if (jfr_depth == 0 || jfr_depth > cap->max_jfr_depth) {
+         jfr_depth = 1; /* no receive traffic in this test, 1 RQE is enough (same as urma_perftest) */
+     }
+-
+-    j->jfce = urma_create_jfce(d->ctx);
+-    if (j->jfce == NULL) {
++    if (pthread_mutex_init(&g->lock, NULL) != 0) {
++        return -1;
++    }
++    g->lock_init = true;
++    g->jfce = urma_create_jfce(d->ctx);
++    if (g->jfce == NULL) {
+         LOGE("urma_create_jfce failed");
+         goto fail;
+     }
+     (void)memset(&jfc_cfg, 0, sizeof(jfc_cfg));
+     jfc_cfg.depth = jfc_depth;
+-    jfc_cfg.jfce = j->jfce;
+-    j->jfc = urma_create_jfc(d->ctx, &jfc_cfg);
+-    if (j->jfc == NULL) {
++    jfc_cfg.jfce = g->jfce;
++    g->jfc = urma_create_jfc(d->ctx, &jfc_cfg);
++    if (g->jfc == NULL) {
+         LOGE("urma_create_jfc(depth=%u) failed", jfc_depth);
+         goto fail;
+     }
+@@ -187,13 +185,35 @@
+     jfr_cfg.flag.bs.tag_matching = URMA_NO_TAG_MATCHING;
+     jfr_cfg.trans_mode = d->trans_mode;
+     jfr_cfg.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
+-    jfr_cfg.jfc = j->jfc;
++    jfr_cfg.jfc = g->jfc;
+     jfr_cfg.token_value = token;
+     jfr_cfg.max_sge = 1;
+-    j->jfr = urma_create_jfr(d->ctx, &jfr_cfg);
+-    if (j->jfr == NULL) {
++    g->jfr = urma_create_jfr(d->ctx, &jfr_cfg);
++    if (g->jfr == NULL) {
+         LOGE("urma_create_jfr failed");
+         goto fail;
++    }
++    return 0;
++
++fail:
++    br_grp_close(d, g);
++    return -1;
++}
++
++int br_grp_add(const br_dev_t *d, br_jetty_grp_t *g, br_jetty_t *j, uint32_t jfs_depth, bool lock_free)
++{
++    const urma_device_cap_t *cap = &d->attr.dev_cap;
++    urma_jfs_cfg_t jfs_cfg;
++    urma_jetty_cfg_t jetty_cfg;
++
++    (void)memset(j, 0, sizeof(*j));
++    j->grp = g;
++    j->jfce = g->jfce;
++    j->jfc = g->jfc;
++    j->jfr = g->jfr;
++    if (jfs_depth == 0 || jfs_depth > cap->max_jfs_depth) {
++        LOGE("jfs_depth %u out of range (1..%u)", jfs_depth, cap->max_jfs_depth);
++        return -1;
+     }
+     (void)memset(&jfs_cfg, 0, sizeof(jfs_cfg));
+     jfs_cfg.depth = jfs_depth;
+@@ -205,21 +225,68 @@
+     jfs_cfg.max_inline_data = 0;
+     jfs_cfg.rnr_retry = URMA_TYPICAL_RNR_RETRY;
+     jfs_cfg.err_timeout = URMA_TYPICAL_ERR_TIMEOUT;
+-    jfs_cfg.jfc = j->jfc;
++    jfs_cfg.jfc = g->jfc; /* shared completion queue of the group */
+     (void)memset(&jetty_cfg, 0, sizeof(jetty_cfg));
+     jetty_cfg.flag.bs.share_jfr = 1;
+     jetty_cfg.jfs_cfg = jfs_cfg;
+-    jetty_cfg.shared.jfr = j->jfr;
++    jetty_cfg.shared.jfr = g->jfr; /* shared receive queue of the group */
+     j->jetty = urma_create_jetty(d->ctx, &jetty_cfg);
+     if (j->jetty == NULL) {
+-        LOGE("urma_create_jetty(jfs_depth=%u) failed", jfs_depth);
+-        goto fail;
+-    }
++        LOGE("urma_create_jetty(jfs_depth=%u, jetty %u of the group) failed", jfs_depth, g->njettys);
++        return -1;
++    }
++    (void)pthread_mutex_lock(&g->lock);
++    g->njettys++;
++    (void)pthread_mutex_unlock(&g->lock);
+     return 0;
+-
+-fail:
+-    br_jetty_destroy(d, j);
+-    return -1;
++}
++
++void br_grp_close(const br_dev_t *d, br_jetty_grp_t *g)
++{
++    if (g->njettys != 0) {
++        LOGW("closing a group that still has %u jetty(s)", g->njettys);
++    }
++    if (g->jfr != NULL) {
++        (void)urma_delete_jfr(g->jfr);
++        g->jfr = NULL;
++    }
++    if (g->jfc != NULL) {
++        (void)urma_delete_jfc(g->jfc);
++        g->jfc = NULL;
++    }
++    if (g->jfce != NULL) {
++        (void)urma_delete_jfce(g->jfce);
++        g->jfce = NULL;
++    }
++    if (g->lock_init) {
++        (void)pthread_mutex_destroy(&g->lock);
++        g->lock_init = false;
++    }
++    (void)d;
++}
++
++int br_jetty_create(const br_dev_t *d, br_jetty_t *j, uint32_t jfs_depth, uint32_t jfc_depth, uint32_t jfr_depth,
++                    bool lock_free)
++{
++    br_jetty_grp_t *g = (br_jetty_grp_t *)calloc(1, sizeof(*g));
++
++    (void)memset(j, 0, sizeof(*j));
++    if (g == NULL) {
++        LOGE("out of memory");
++        return -1;
++    }
++    g->own = true;
++    if (br_grp_open(d, g, jfc_depth, jfr_depth) != 0) {
++        free(g);
++        return -1;
++    }
++    if (br_grp_add(d, g, j, jfs_depth, lock_free) != 0) {
++        br_grp_close(d, g);
++        free(g);
++        (void)memset(j, 0, sizeof(*j));
++        return -1;
++    }
++    return 0;
+ }
+ 
+ int br_jetty_connect(const br_dev_t *d, br_jetty_t *j, const urma_jetty_id_t *remote_id, const urma_token_t *token)
+@@ -280,25 +347,31 @@
+ 
+ void br_jetty_destroy(const br_dev_t *d, br_jetty_t *j)
+ {
++    br_jetty_grp_t *g = j->grp;
++
+     if (j->tjetty != NULL) {
+         br_jetty_disconnect(d, j);
+     }
+     if (j->jetty != NULL) {
+         (void)urma_delete_jetty(j->jetty);
+         j->jetty = NULL;
+-    }
+-    if (j->jfr != NULL) {
+-        (void)urma_delete_jfr(j->jfr);
+-        j->jfr = NULL;
+-    }
+-    if (j->jfc != NULL) {
+-        (void)urma_delete_jfc(j->jfc);
+-        j->jfc = NULL;
+-    }
+-    if (j->jfce != NULL) {
+-        (void)urma_delete_jfce(j->jfce);
+-        j->jfce = NULL;
+-    }
++        if (g != NULL) {
++            (void)pthread_mutex_lock(&g->lock);
++            if (g->njettys > 0) {
++                g->njettys--;
++            }
++            (void)pthread_mutex_unlock(&g->lock);
++        }
++    }
++    /* a jetty owns only its JFS: the jfce/jfc/jfr belong to the group */
++    if (g != NULL && g->own) {
++        br_grp_close(d, g);
++        free(g);
++    }
++    j->grp = NULL;
++    j->jfce = NULL;
++    j->jfc = NULL;
++    j->jfr = NULL;
+ }
+ 
+ urma_target_seg_t *br_seg_register(const br_dev_t *d, uint64_t va, uint64_t len, bool non_pin,
+--- a/src/br_urma.h
++++ b/src/br_urma.h
+@@ -27,10 +27,27 @@
+     uint8_t priority;
+ } br_dev_t;
+ 
++/*
++ * A group is ONE jfce + jfc + jfr shared by any number of jettys: every jetty of the
++ * group has its own JFS (send queue) but reports its completions to the same JFC, so a
++ * single poll loop drives all of them and the completion-queue resources are shared.
++ * Completions arriving on a shared JFC are mixed: user_ctx must identify the jetty.
++ */
++typedef struct br_jetty_grp {
++    urma_jfce_t *jfce;
++    urma_jfc_t *jfc;
++    urma_jfr_t *jfr;
++    uint32_t njettys;
++    bool own;        /* private group of a single jetty created by br_jetty_create() */
++    bool lock_init;  /* lock has been initialised */
++    pthread_mutex_t lock;
++} br_jetty_grp_t;
++
+ typedef struct br_jetty {
+-    urma_jfce_t *jfce;
+-    urma_jfc_t *jfc;     /* completions of jfs (and jfr) are polled from here */
+-    urma_jfr_t *jfr;
++    urma_jfce_t *jfce; /* = grp->jfce (kept for logging convenience) */
++    urma_jfc_t *jfc;   /* = grp->jfc: completions of jfs (and jfr) are polled from here */
++    urma_jfr_t *jfr;   /* = grp->jfr */
++    br_jetty_grp_t *grp;
+     urma_jetty_t *jetty;
+     urma_target_jetty_t *tjetty; /* remote jetty, set by br_jetty_connect() */
+     bool bound;                  /* RC: bind done, unbind needed on disconnect */
+@@ -47,7 +64,17 @@
+ void br_dev_close(br_dev_t *d);
+ void br_dev_dump(const br_dev_t *d);
+ 
+-/* creates jfce + jfc + jfr + jetty(jfs) the same way as urma_sample.c */
++/*
++ * Shared group: br_grp_open() creates jfce + jfc + jfr, then br_grp_add() may be called
++ * any number of times to add a jetty (own JFS, same JFC/JFR). jfc_depth is the TOTAL
++ * completion depth of the group (clamped to the device max_jfc_depth).
++ */
++int br_grp_open(const br_dev_t *d, br_jetty_grp_t *g, uint32_t jfc_depth, uint32_t jfr_depth);
++int br_grp_add(const br_dev_t *d, br_jetty_grp_t *g, br_jetty_t *j, uint32_t jfs_depth, bool lock_free);
++/* call after every jetty of the group has been destroyed with br_jetty_destroy() */
++void br_grp_close(const br_dev_t *d, br_jetty_grp_t *g);
++
++/* creates a private group (jfce + jfc + jfr) + one jetty, the same way as urma_sample.c */
+ int br_jetty_create(const br_dev_t *d, br_jetty_t *j, uint32_t jfs_depth, uint32_t jfc_depth, uint32_t jfr_depth,
+                     bool lock_free);
+ /* urma_import_jetty() + urma_bind_jetty() (RC) / urma_advise_jetty() (RM, non-UB) */
+--- a/src/br_util.c
++++ b/src/br_util.c
+@@ -607,3 +607,243 @@
+     return -1;
+ #endif
+ }
++
++/* ------------------------------------------------------------------ */
++/* NUMA topology / affinity / per-thread memory policy                */
++/* ------------------------------------------------------------------ */
++#ifndef MPOL_DEFAULT
++#define MPOL_DEFAULT 0
++#endif
++#ifndef SYS_move_pages
++#define SYS_move_pages 279 /* x86_64; other archs define it in <sys/syscall.h> */
++#endif
++
++#define BR_TOPO_MAX_CPUS 4096
++
++static pthread_once_t g_topo_once = PTHREAD_ONCE_INIT;
++static int g_topo_nodes[BR_MAX_NUMA_NODES];
++static int g_topo_nnodes;
++static int g_topo_cpu2node[BR_TOPO_MAX_CPUS];
++
++/* read "<a>[-<b>][, ...]" from a sysfs file; returns the entry count, -1 on error */
++static int br_sysfs_list(const char *path, int *out, int max)
++{
++    FILE *fp = fopen(path, "r");
++    char line[1024];
++    int n;
++
++    if (fp == NULL) {
++        return -1;
++    }
++    if (fgets(line, sizeof(line), fp) == NULL) {
++        (void)fclose(fp);
++        return -1;
++    }
++    (void)fclose(fp);
++    line[strcspn(line, "\r\n")] = '\0';
++    n = br_parse_cpulist(line, out, max);
++    return n;
++}
++
++static void br_topo_init(void)
++{
++    int raw[BR_MAX_NUMA_NODES];
++    int cpus[BR_TOPO_MAX_CPUS];
++    int nraw;
++    int i;
++
++    for (i = 0; i < BR_TOPO_MAX_CPUS; i++) {
++        g_topo_cpu2node[i] = -1;
++    }
++    nraw = br_sysfs_list("/sys/devices/system/node/possible", raw, BR_MAX_NUMA_NODES);
++    if (nraw <= 0) {
++        return; /* no NUMA sysfs: topology unknown */
++    }
++    for (i = 0; i < nraw; i++) {
++        int node = raw[i];
++        int ncpu;
++        int k;
++
++        if (node < 0 || node >= BR_MAX_NUMA_NODES || g_topo_nnodes >= BR_MAX_NUMA_NODES) {
++            continue;
++        }
++        g_topo_nodes[g_topo_nnodes++] = node; /* kept even when the node has no cpus (memory-less) */
++        ncpu = br_numa_node_cpulist(node, cpus, BR_TOPO_MAX_CPUS);
++        for (k = 0; k < ncpu; k++) {
++            if (cpus[k] >= 0 && cpus[k] < BR_TOPO_MAX_CPUS) {
++                g_topo_cpu2node[cpus[k]] = node;
++            }
++        }
++    }
++}
++
++int br_numa_node_list(int *nodes, int max)
++{
++    int n;
++    int i;
++
++    (void)pthread_once(&g_topo_once, br_topo_init);
++    n = (g_topo_nnodes < max) ? g_topo_nnodes : max;
++    for (i = 0; i < n; i++) {
++        nodes[i] = g_topo_nodes[i];
++    }
++    return n;
++}
++
++int br_numa_node_cpulist(int node, int *cpus, int max)
++{
++    char path[128];
++
++    (void)snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
++    return br_sysfs_list(path, cpus, max);
++}
++
++int br_numa_cpu_node(int cpu)
++{
++    (void)pthread_once(&g_topo_once, br_topo_init);
++    if (cpu < 0 || cpu >= BR_TOPO_MAX_CPUS) {
++        return -1;
++    }
++    return g_topo_cpu2node[cpu];
++}
++
++int br_thread_set_affinity(const int *cpus, int n)
++{
++#ifdef __linux__
++    cpu_set_t set;
++    int i;
++
++    if (cpus == NULL || n <= 0) {
++        return -1;
++    }
++    CPU_ZERO(&set);
++    for (i = 0; i < n; i++) {
++        if (cpus[i] < 0 || cpus[i] >= CPU_SETSIZE) {
++            return -1;
++        }
++        CPU_SET(cpus[i], &set);
++    }
++    return sched_setaffinity(0, sizeof(set), &set);
++#else
++    (void)cpus;
++    (void)n;
++    return -1;
++#endif
++}
++
++int br_mempolicy_set(const int *nodes, int n)
++{
++#ifdef __linux__
++    unsigned long mask[16]; /* up to 1024 nodes */
++    unsigned long maxnode = sizeof(mask) * 8;
++    int mode = MPOL_DEFAULT;
++    int i;
++
++    (void)memset(mask, 0, sizeof(mask));
++    if (n < 0 || n > (int)maxnode) {
++        return -1;
++    }
++    if (n == 1) {
++        mode = MPOL_BIND;
++    } else if (n > 1) {
++        mode = MPOL_INTERLEAVE;
++    }
++    for (i = 0; i < n; i++) {
++        if (nodes[i] < 0 || nodes[i] >= (int)maxnode) {
++            return -1;
++        }
++        mask[nodes[i] / (sizeof(unsigned long) * 8)] |= 1ul << (nodes[i] % (sizeof(unsigned long) * 8));
++    }
++    if (syscall(SYS_set_mempolicy, mode, (n > 0) ? mask : NULL, (n > 0) ? maxnode : 0, 0) != 0) {
++        return -1;
++    }
++    return 0;
++#else
++    (void)nodes;
++    (void)n;
++    return -1;
++#endif
++}
++
++int br_numa_cpus_to_nodes(const int *cpus, int n, int *nodes, int max)
++{
++    int count = 0;
++    int i;
++    int k;
++
++    for (i = 0; i < n; i++) {
++        int node = br_numa_cpu_node(cpus[i]);
++        if (node < 0) {
++            continue;
++        }
++        for (k = 0; k < count; k++) {
++            if (nodes[k] == node) {
++                break;
++            }
++        }
++        if (k == count) {
++            if (count >= max) {
++                return count;
++            }
++            nodes[count++] = node;
++        }
++    }
++    return count;
++}
++
++int br_numa_page_distribution(const void *base, uint64_t len, uint64_t stride, uint64_t *per_node, int max_nodes)
++{
++#ifdef __linux__
++    enum { BATCH = 512 };
++    const uint8_t *p = (const uint8_t *)base;
++    void *pages[BATCH];
++    int status[BATCH];
++    uint64_t counts[BR_MAX_NUMA_NODES];
++    uint64_t off;
++    int nnodes;
++    int i;
++
++    if (base == NULL || len == 0 || stride == 0 || max_nodes <= 0) {
++        return -1;
++    }
++    nnodes = (max_nodes < BR_MAX_NUMA_NODES) ? max_nodes : BR_MAX_NUMA_NODES;
++    (void)memset(counts, 0, sizeof(counts[0]) * (size_t)nnodes);
++    for (off = 0; off < len;) {
++        uint64_t next = off; /* offset of the first sample of the next batch */
++        int n = 0;
++        int rc;
++
++        /* one sample per `stride` bytes: the start of the page holding each sample offset */
++        while (next < len && n < BATCH) {
++            pages[n++] = (void *)(p + (next & ~(uint64_t)(BR_PAGE - 1)));
++            next += stride;
++        }
++        rc = (int)syscall(SYS_move_pages, 0, n, pages, NULL, status, 0);
++        if (rc != 0) {
++            return -1;
++        }
++        for (i = 0; i < n; i++) {
++            if (status[i] >= 0 && status[i] < nnodes) {
++                counts[status[i]]++;
++            }
++        }
++        off = next;
++    }
++    (void)memset(per_node, 0, sizeof(per_node[0]) * (size_t)nnodes);
++    nnodes = 0;
++    for (i = 0; i < BR_MAX_NUMA_NODES && i < max_nodes; i++) {
++        if (counts[i] != 0) {
++            per_node[i] = counts[i] * stride;
++            nnodes = i + 1;
++        }
++    }
++    return nnodes;
++#else
++    (void)base;
++    (void)len;
++    (void)stride;
++    (void)per_node;
++    (void)max_nodes;
++    return -1;
++#endif
++}
+--- a/src/br_util.h
++++ b/src/br_util.h
+@@ -9,6 +9,7 @@
+ #define BR_UTIL_H
+ 
+ #include <errno.h>
++#include <pthread.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -268,6 +269,23 @@
+ int br_proc_kb(const char *file, const char *key, uint64_t *kb); /* /proc readers */
+ int br_numa_apply(const char *policy); /* "default" | "interleave" | "node:N" */
+ 
++/* ---- NUMA topology / CPU affinity / per-thread memory policy ---- */
++#define BR_MAX_NUMA_NODES 64
++int br_numa_node_list(int *nodes, int max); /* sysfs "possible" nodes, returns the count (0 if unknown) */
++int br_numa_node_cpulist(int node, int *cpus, int max); /* cpus of one node, returns the count */
++int br_numa_cpu_node(int cpu); /* node of one cpu, -1 if unknown */
++int br_thread_set_affinity(const int *cpus, int n); /* sched_setaffinity of the calling thread */
++/* set_mempolicy() of the calling thread: n == 0 default, n == 1 MPOL_BIND, n > 1 MPOL_INTERLEAVE */
++int br_mempolicy_set(const int *nodes, int n);
++/* distinct NUMA nodes covered by a cpu list, returns the node count */
++int br_numa_cpus_to_nodes(const int *cpus, int n, int *nodes, int max);
++/*
++ * Approximate how much of [base, base+len) is resident on each NUMA node: one page per
++ * `stride` bytes is queried with move_pages(). per_node[] is filled with bytes, the node
++ * count is returned; -1 when the kernel refuses the query (nothing is written then).
++ */
++int br_numa_page_distribution(const void *base, uint64_t len, uint64_t stride, uint64_t *per_node, int max_nodes);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/src/urma_br_client.c
++++ b/src/urma_br_client.c
+@@ -9,6 +9,16 @@
+  * (flag.bs.complete_enable, "cq_mod" pattern of urma_perftest), so one CR
+  * per batch. JFS depth is qp_depth x 33 and completion is in-order, so the
+  * in-flight accounting is exact and the SQ can never overflow.
++ *
++ * Threading / jetty model
++ *   - one worker thread = one poll loop; every worker owns N jettys
++ *     (--jettys-per-thread). By default the N jettys of a worker form ONE group:
++ *     they share a single jfce/jfc/jfr and only have their own JFS, so a single
++ *     urma_poll_jfc() drives all of them (completions are told apart by user_ctx).
++ *     --no-share-jfc gives every jetty its own private group instead.
++ *   - each worker creates its own urma objects AFTER it has been pinned, so the
++ *     jetty resources, the WR templates and the registered landing buffer are
++ *     allocated on the NUMA node the worker runs on (--numa auto).
+  *
+  * Build: make urma_br_client
+  */
+@@ -29,6 +39,11 @@
+ 
+ #define BR_SYNC_MAGIC 0x53594e43524431ull /* user_ctx of synchronous verification reads */
+ #define BR_SYNC_TIMEOUT_NS (10ull * 1000 * 1000 * 1000)
++#define BR_MAX_JPT 64                      /* max jettys per worker thread */
++#define BR_CTX_SEQ_MASK ((1ull << 56) - 1) /* user_ctx = jetty << 56 | batch seq of that jetty */
++#define BR_ERR_INIT 10                     /* worker could not create its urma objects */
++
++enum cli_numa { BR_NUMA_OFF = 0, BR_NUMA_AUTO = 1, BR_NUMA_INTERLEAVE = 2 };
+ 
+ typedef struct cli_cfg {
+     const char *dev;
+@@ -39,7 +54,9 @@
+     const char *server_ip;
+     uint16_t port;
+     uint32_t threads;
+-    uint32_t qp_depth;   /* in-flight batches per thread */
++    uint32_t njet;       /* jettys per worker thread */
++    bool share_jfc;     /* the jettys of one worker share jfce/jfc/jfr */
++    uint32_t qp_depth;   /* in-flight batches per thread AND per jetty */
+     uint32_t cq_mod;     /* one CR per cq_mod WRs, must divide BR_BATCH */
+     uint32_t hot_segs;   /* values are drawn from the first hot_segs segments */
+     uint32_t duration_s;
+@@ -47,6 +64,7 @@
+     double target_qps;   /* 0 = closed loop */
+     uint32_t verify;
+     const char *cpus;
++    int numa;            /* enum cli_numa */
+     const char *csv;
+     const char *ts_file;
+     uint32_t max_samples;
+@@ -62,21 +80,34 @@
+     uint64_t hot_values; /* hot_segs * vps */
+ } remote_t;
+ 
++/* per jetty in-flight accounting of one worker */
++typedef struct jet_state {
++    uint32_t inflight;  /* WRs posted and not yet completed */
++    uint64_t next_seq;  /* next batch to post */
++    uint64_t done_seq;  /* first batch not yet completed */
++} jet_state_t;
++
+ typedef struct worker {
+     int id;
+     int cpu;
++    int numa_node; /* node the worker's memory was bound to, -1 = none */
+     pthread_t tid;
+     atomic_int failed;
+-    br_jetty_t j;
++    atomic_int init_done;
++    uint32_t njet;
++    bool share_jfc;
++    br_jetty_grp_t grp;  /* shared jfce/jfc/jfr of this worker's jettys (share_jfc) */
++    bool grp_open;
++    br_jetty_t *jets;        /* njet jettys of this worker */
+     urma_target_seg_t **segs; /* hot_segs remote segments */
+     uint64_t *seg_va;         /* remote va of each hot segment */
+     urma_target_seg_t *lseg;  /* local registered buffer */
+     uint8_t *buf;
+     size_t buf_len;
+-    urma_jfs_wr_t *wr; /* nslots * BR_BATCH, pre-built chain */
++    urma_jfs_wr_t *wr; /* njet * qp_depth * BR_BATCH, pre-built chains */
+     urma_sge_t *src;   /* remote sges  (one per WR) */
+     urma_sge_t *dst;   /* local sges   (one per WR) */
+-    uint64_t *t0;      /* post timestamp per slot */
++    uint64_t *t0;      /* post timestamp per (jetty, slot) */
+     br_latbuf_t lat;
+     uint64_t posted;         /* batches posted */
+     uint64_t completed;      /* batches completed */
+@@ -101,7 +132,11 @@
+ static atomic_ullong g_t_end;
+ static uint64_t g_rate_interval_ns; /* 0 = closed loop */
+ static uint32_t g_nsecs;
+-static pthread_barrier_t g_barrier;
++static uint32_t g_jfs_depth;  /* JFS depth of every jetty = qp_depth * BR_BATCH */
++static uint32_t g_jfc_depth; /* JFC depth of every (shared) group */
++static uint32_t g_lat_cap;
++static uint32_t g_total_jettys; /* threads * njet */
++static atomic_int g_go;          /* workers spin on this until everything is connected */
+ static worker_t *g_workers;
+ static int g_errors; /* fatal conditions: worker failures, data mismatches, output errors */
+ 
+@@ -134,6 +169,32 @@
+         return URMA_UTP;
+     }
+     return -2;
++}
++
++static int parse_numa(const char *s)
++{
++    if (strcmp(s, "off") == 0) {
++        return BR_NUMA_OFF;
++    }
++    if (strcmp(s, "auto") == 0) {
++        return BR_NUMA_AUTO;
++    }
++    if (strcmp(s, "interleave") == 0) {
++        return BR_NUMA_INTERLEAVE;
++    }
++    return -1;
++}
++
++static const char *numa_name(int mode)
++{
++    switch (mode) {
++    case BR_NUMA_AUTO:
++        return "auto";
++    case BR_NUMA_INTERLEAVE:
++        return "interleave";
++    default:
++        return "off";
++    }
+ }
+ 
+ static void usage(const char *prog)
+@@ -151,21 +212,29 @@
+         "  -p, --port N            target out-of-band TCP port (default 18515)\n"
+         "\n"
+         "Load shape\n"
+-        "  -T, --threads N         worker threads, one jetty (JFS/JFC/TP) each (default 8)\n"
+-        "  -q, --qp-depth N        max in-flight batches per thread; JFS depth = N x 33 (default 8)\n"
++        "  -T, --threads N         worker threads (poll loops), default 8\n"
++        "      --jettys-per-thread N  jettys driven by one worker (default 1); total = threads x N,\n"
++        "                          every jetty: qp_depth in-flight batches, JFS depth = qp_depth x 33\n"
++        "      --no-share-jfc     every jetty gets its own jfce/jfc/jfr (default: the jettys of one\n"
++        "                          worker share one jfce/jfc/jfr and a single poll loop)\n"
++        "  -q, --qp-depth N        max in-flight batches per thread and per jetty (default 8)\n"
+         "  -Q, --cq-mod N          generate one CR per N WRs; one of 1, 3, 11, 33 (default 33)\n"
+-        "  -H, --hot-segs N        draw values from the first N target segments: hot set = N GiB\n"
++        "  -H, --hot-segs N        draw values from the first N target segments\n"
+         "                          (default: all segments reported by the target)\n"
+         "  -w, --warmup S          warm-up seconds, excluded from statistics (default 10)\n"
+         "  -D, --duration S        measurement window in seconds (default 60)\n"
+         "  -R, --target-qps Q      open loop: pace to Q batches/s in total, 0 = closed loop (default 0)\n"
+-        "      --cpus LIST         pin worker i to LIST[i %% n], e.g. \"0-7\" or \"0-3,32-35\" (default: no pinning)\n"
++        "      --cpus LIST         pin worker i to LIST[i %% n], e.g. \"0-7\" or \"0-3,32-35\" (default: none)\n"
++        "      --numa MODE         off | auto | interleave (default off). auto: bind the memory of each\n"
++        "                          worker to the NUMA node of its pinned cpu (needs --cpus); interleave:\n"
++        "                          spread it over all nodes. Applies to jettys, WR templates and the\n"
++        "                          registered landing buffer, which are created by the worker itself.\n"
+         "      --lock-free         create JFS with flag.bs.lock_free (single thread per JFS)\n"
+         "\n"
+         "Checks and output\n"
+         "      --verify N          after the run, read N values and compare with the expected content\n"
+         "                          (default 64, 0 = skip)\n"
+-        "      --no-precheck       skip the 16-value read check done by every worker before the run\n"
++        "      --no-precheck       skip the 16-value read check done by every jetty before the run\n"
+         "      --csv FILE          append one summary row to FILE (header added when new)\n"
+         "      --ts-file FILE      write per-second QPS / average latency to FILE\n"
+         "      --max-samples N     latency samples kept in memory for percentiles, total (default %u)\n"
+@@ -199,6 +268,9 @@
+         { "csv", required_argument, NULL, 1004 },
+         { "ts-file", required_argument, NULL, 1005 },
+         { "max-samples", required_argument, NULL, 1006 },
++        { "jettys-per-thread", required_argument, NULL, 1007 },
++        { "no-share-jfc", no_argument, NULL, 1008 },
++        { "numa", required_argument, NULL, 1009 },
+         { "verbose", no_argument, NULL, 'v' },
+         { "help", no_argument, NULL, 'h' },
+         { NULL, 0, NULL, 0 },
+@@ -213,6 +285,8 @@
+     c->priority = -1;
+     c->port = 18515;
+     c->threads = 8;
++    c->njet = 1;
++    c->share_jfc = true;
+     c->qp_depth = 8;
+     c->cq_mod = BR_BATCH;
+     c->hot_segs = 0; /* = all */
+@@ -222,6 +296,7 @@
+     c->verify = 64;
+     c->max_samples = 20000000;
+     c->precheck = true;
++    c->numa = BR_NUMA_OFF;
+ 
+     while ((opt = getopt_long(argc, argv, "d:i:m:t:O:S:p:T:q:Q:H:w:D:R:vh", opts, NULL)) != -1) {
+         switch (opt) {
+@@ -288,6 +363,19 @@
+         case 1006:
+             c->max_samples = (uint32_t)strtoul(optarg, NULL, 0);
+             break;
++        case 1007:
++            c->njet = (uint32_t)strtoul(optarg, NULL, 0);
++            break;
++        case 1008:
++            c->share_jfc = false;
++            break;
++        case 1009:
++            c->numa = parse_numa(optarg);
++            if (c->numa < 0) {
++                (void)fprintf(stderr, "--numa must be off, auto or interleave\n");
++                return -1;
++            }
++            break;
+         case 'v':
+             g_br_log_level = BR_LOG_DEBUG;
+             break;
+@@ -300,8 +388,9 @@
+     if (optind != argc) {
+         return -1;
+     }
+-    if (c->server_ip == NULL || c->threads == 0 || c->threads > 4096 || c->qp_depth == 0 || c->max_samples == 0 ||
+-        c->trans_mode == -2 || c->tp_type == -2 || c->priority < -1 || c->priority > 15 || c->target_qps < 0) {
++    if (c->server_ip == NULL || c->threads == 0 || c->threads > 4096 || c->njet == 0 || c->njet > BR_MAX_JPT ||
++        c->threads > UINT32_MAX / c->njet || c->qp_depth == 0 || c->max_samples == 0 || c->trans_mode == -2 ||
++        c->tp_type == -2 || c->priority < -1 || c->priority > 15 || c->target_qps < 0) {
+         return -1;
+     }
+     if (BR_BATCH % c->cq_mod != 0) {
+@@ -314,44 +403,53 @@
+ /* ------------------------------------------------------------------ */
+ /* worker resources                                                   */
+ /* ------------------------------------------------------------------ */
++static uint64_t batch_ctx(uint32_t jet, uint64_t seq)
++{
++    return ((uint64_t)jet << 56) | (seq & BR_CTX_SEQ_MASK);
++}
++
+ static void template_init(const worker_t *w)
+ {
+     const uint32_t vs = g_remote.hello.value_size;
++    uint32_t jet;
+     uint32_t slot;
+     uint32_t k;
+ 
+-    for (slot = 0; slot < g.qp_depth; slot++) {
+-        for (k = 0; k < BR_BATCH; k++) {
+-            uint32_t idx = slot * BR_BATCH + k;
+-            w->wr[idx].opcode = URMA_OPC_READ;
+-            w->wr[idx].flag.value = 0; /* default place/comp order: in-order completion */
+-            w->wr[idx].flag.bs.complete_enable = ((k + 1) % g.cq_mod == 0) ? URMA_COMPLETE_ENABLE : URMA_COMPLETE_DISABLE;
+-            w->wr[idx].tjetty = w->j.tjetty;
+-            w->wr[idx].user_ctx = 0;
+-            w->wr[idx].rw.src.sge = &w->src[idx];
+-            w->wr[idx].rw.src.num_sge = 1; /* READ: exactly one remote sge */
+-            w->wr[idx].rw.dst.sge = &w->dst[idx];
+-            w->wr[idx].rw.dst.num_sge = 1;
+-            w->wr[idx].rw.target_hint = 0;
+-            w->wr[idx].rw.notify_data = 0;
+-            w->wr[idx].next = (k + 1 < BR_BATCH) ? &w->wr[idx + 1] : NULL;
+-            w->src[idx].len = vs;
+-            w->src[idx].tseg = NULL; /* filled per batch */
+-            w->src[idx].user_tseg = NULL;
+-            w->dst[idx].addr = (uint64_t)(w->buf + (size_t)idx * vs);
+-            w->dst[idx].len = vs;
+-            w->dst[idx].tseg = w->lseg;
+-            w->dst[idx].user_tseg = NULL;
+-        }
+-    }
+-}
+-
+-static inline void prepare_batch(worker_t *w, uint32_t slot, uint64_t seq)
++    for (jet = 0; jet < w->njet; jet++) {
++        for (slot = 0; slot < g.qp_depth; slot++) {
++            for (k = 0; k < BR_BATCH; k++) {
++                uint32_t idx = (jet * g.qp_depth + slot) * BR_BATCH + k;
++                w->wr[idx].opcode = URMA_OPC_READ;
++                w->wr[idx].flag.value = 0; /* default place/comp order: in-order completion */
++                w->wr[idx].flag.bs.complete_enable =
++                    ((k + 1) % g.cq_mod == 0) ? URMA_COMPLETE_ENABLE : URMA_COMPLETE_DISABLE;
++                w->wr[idx].tjetty = w->jets[jet].tjetty;
++                w->wr[idx].user_ctx = 0;
++                w->wr[idx].rw.src.sge = &w->src[idx];
++                w->wr[idx].rw.src.num_sge = 1; /* READ: exactly one remote sge */
++                w->wr[idx].rw.dst.sge = &w->dst[idx];
++                w->wr[idx].rw.dst.num_sge = 1;
++                w->wr[idx].rw.target_hint = 0;
++                w->wr[idx].rw.notify_data = 0;
++                w->wr[idx].next = (k + 1 < BR_BATCH) ? &w->wr[idx + 1] : NULL;
++                w->src[idx].len = vs;
++                w->src[idx].tseg = NULL; /* filled per batch */
++                w->src[idx].user_tseg = NULL;
++                w->dst[idx].addr = (uint64_t)(w->buf + (size_t)idx * vs);
++                w->dst[idx].len = vs;
++                w->dst[idx].tseg = w->lseg;
++                w->dst[idx].user_tseg = NULL;
++            }
++        }
++    }
++}
++
++static inline void prepare_batch(worker_t *w, uint32_t base, uint64_t seq, uint32_t jet)
+ {
+     const uint32_t vs = g_remote.hello.value_size;
+     const uint64_t vps = g_remote.vps;
+-    urma_jfs_wr_t *wr = &w->wr[slot * BR_BATCH];
+-    urma_sge_t *src = &w->src[slot * BR_BATCH];
++    urma_jfs_wr_t *wr = &w->wr[base * BR_BATCH];
++    urma_sge_t *src = &w->src[base * BR_BATCH];
+     uint32_t k;
+ 
+     for (k = 0; k < BR_BATCH; k++) {
+@@ -359,27 +457,35 @@
+         uint32_t seg = (uint32_t)(vidx / vps);
+         src[k].addr = w->seg_va[seg] + (vidx - (uint64_t)seg * vps) * vs;
+         src[k].tseg = w->segs[seg];
+-        wr[k].user_ctx = seq;
+-    }
+-}
+-
+-static int worker_init(worker_t *w, uint32_t jfs_depth, uint32_t jfc_depth, uint32_t lat_cap)
++        wr[k].user_ctx = batch_ctx(jet, seq);
++    }
++}
++
++/*
++ * Runs INSIDE the worker thread, after pinning and the NUMA memory policy were applied,
++ * so that everything allocated here lands on the worker's node.
++ */
++static int worker_resources(worker_t *w)
+ {
+     const uint32_t vs = g_remote.hello.value_size;
++    const size_t nwr = (size_t)w->njet * g.qp_depth * BR_BATCH;
++    uint32_t k;
+     uint32_t i;
+ 
+     atomic_init(&w->failed, 0);
++    w->jets = (br_jetty_t *)calloc(w->njet, sizeof(br_jetty_t));
+     w->segs = (urma_target_seg_t **)calloc(g.hot_segs, sizeof(urma_target_seg_t *));
+     w->seg_va = (uint64_t *)calloc(g.hot_segs, sizeof(uint64_t));
+-    w->buf_len = (size_t)g.qp_depth * BR_BATCH * vs;
+-    w->wr = (urma_jfs_wr_t *)calloc((size_t)g.qp_depth * BR_BATCH, sizeof(urma_jfs_wr_t));
+-    w->src = (urma_sge_t *)calloc((size_t)g.qp_depth * BR_BATCH, sizeof(urma_sge_t));
+-    w->dst = (urma_sge_t *)calloc((size_t)g.qp_depth * BR_BATCH, sizeof(urma_sge_t));
+-    w->t0 = (uint64_t *)calloc(g.qp_depth, sizeof(uint64_t));
++    w->buf_len = nwr * vs;
++    w->wr = (urma_jfs_wr_t *)calloc(nwr, sizeof(urma_jfs_wr_t));
++    w->src = (urma_sge_t *)calloc(nwr, sizeof(urma_sge_t));
++    w->dst = (urma_sge_t *)calloc(nwr, sizeof(urma_sge_t));
++    w->t0 = (uint64_t *)calloc((size_t)w->njet * g.qp_depth, sizeof(uint64_t));
+     w->sec_cnt = (uint64_t *)calloc(g_nsecs, sizeof(uint64_t));
+     w->sec_sum = (unsigned __int128 *)calloc(g_nsecs, sizeof(unsigned __int128));
+-    if (w->segs == NULL || w->seg_va == NULL || w->wr == NULL || w->src == NULL || w->dst == NULL || w->t0 == NULL ||
+-        w->sec_cnt == NULL || w->sec_sum == NULL || br_latbuf_init(&w->lat, lat_cap) != 0) {
++    if (w->jets == NULL || w->segs == NULL || w->seg_va == NULL || w->wr == NULL || w->src == NULL ||
++        w->dst == NULL || w->t0 == NULL || w->sec_cnt == NULL || w->sec_sum == NULL ||
++        br_latbuf_init(&w->lat, g_lat_cap) != 0) {
+         LOGE("worker %d: out of memory", w->id);
+         return -1;
+     }
+@@ -390,8 +496,20 @@
+         }
+         w->seg_va[i] = g_remote.segs[i].va;
+     }
+-    if (br_jetty_create(&g_dev, &w->j, jfs_depth, jfc_depth, 1, g.lock_free) != 0) {
+-        return -1;
++    if (w->share_jfc) {
++        if (br_grp_open(&g_dev, &w->grp, g_jfc_depth, 1) != 0) {
++            return -1;
++        }
++        w->grp_open = true;
++    }
++    for (k = 0; k < w->njet; k++) {
++        if (w->share_jfc) {
++            if (br_grp_add(&g_dev, &w->grp, &w->jets[k], g_jfs_depth, g.lock_free) != 0) {
++                return -1;
++            }
++        } else if (br_jetty_create(&g_dev, &w->jets[k], g_jfs_depth, g_jfc_depth, 1, g.lock_free) != 0) {
++            return -1;
++        }
+     }
+     w->buf = (uint8_t *)br_alloc_aligned(w->buf_len + BR_PAGE, BR_PAGE, BR_HUGE_NONE);
+     if (w->buf == NULL) {
+@@ -410,9 +528,18 @@
+ {
+     uint32_t i;
+ 
+-    br_jetty_destroy(&g_dev, &w->j);
++    if (w->jets != NULL) {
++        for (i = 0; i < w->njet; i++) {
++            br_jetty_destroy(&g_dev, &w->jets[i]);
++        }
++    }
++    if (w->grp_open) {
++        br_grp_close(&g_dev, &w->grp); /* must follow br_jetty_destroy() of every jetty */
++        w->grp_open = false;
++    }
+     if (w->lseg != NULL) {
+         (void)urma_unregister_seg(w->lseg);
++        w->lseg = NULL;
+     }
+     for (i = 0; i < g.hot_segs; i++) {
+         if (w->segs != NULL && w->segs[i] != NULL) {
+@@ -422,6 +549,7 @@
+     if (w->buf != NULL) {
+         br_free_aligned(w->buf, w->buf_len + BR_PAGE);
+     }
++    free(w->jets);
+     free(w->segs);
+     free(w->seg_va);
+     free(w->wr);
+@@ -436,12 +564,14 @@
+ /* ------------------------------------------------------------------ */
+ /* synchronous read + content check (precheck / post-verify)          */
+ /* ------------------------------------------------------------------ */
+-static int sync_read_check(worker_t *w, uint32_t count, uint64_t *fails)
++/* reads `count` values one by one through jetty number `jet` of worker w */
++static int sync_read_check(worker_t *w, uint32_t jet, uint32_t count, uint64_t *fails)
+ {
+     const uint32_t vs = g_remote.hello.value_size;
+-    urma_jfs_wr_t *wr = &w->wr[0];
+-    urma_sge_t *src = &w->src[0];
+-    urma_sge_t *dst = &w->dst[0];
++    urma_jfs_wr_t *wr = &w->wr[(jet * g.qp_depth) * BR_BATCH];
++    urma_sge_t *src = &w->src[(jet * g.qp_depth) * BR_BATCH];
++    urma_sge_t *dst = &w->dst[(jet * g.qp_depth) * BR_BATCH];
++    uint8_t *landing = w->buf + (size_t)(jet * g.qp_depth) * BR_BATCH * vs;
+     uint8_t *tmp = (uint8_t *)malloc(vs);
+     urma_cr_t cr;
+     uint32_t k;
+@@ -458,26 +588,27 @@
+ 
+         src[0].addr = w->seg_va[seg] + (vidx - (uint64_t)seg * g_remote.vps) * vs;
+         src[0].tseg = w->segs[seg];
+-        dst[0].addr = (uint64_t)(uintptr_t)w->buf;
++        dst[0].addr = (uint64_t)(uintptr_t)landing;
+         wr[0].flag.value = 0;
+         wr[0].flag.bs.complete_enable = URMA_COMPLETE_ENABLE;
+         wr[0].user_ctx = BR_SYNC_MAGIC;
+         wr[0].next = NULL;
+-        (void)memset(w->buf, 0, vs);
++        (void)memset(landing, 0, vs);
+         t0 = br_now_ns();
+-        if (urma_post_jetty_send_wr(w->j.jetty, wr, &bad) != URMA_SUCCESS) {
+-            LOGE("worker %d: post of verification read failed", w->id);
++        if (urma_post_jetty_send_wr(w->jets[jet].jetty, wr, &bad) != URMA_SUCCESS) {
++            LOGE("worker %d jetty %u: post of verification read failed", w->id, jet);
+             goto fail;
+         }
+         for (;;) {
+-            int n = urma_poll_jfc(w->j.jfc, 1, &cr);
++            int n = urma_poll_jfc(w->jets[jet].jfc, 1, &cr);
+             if (n < 0) {
+-                LOGE("worker %d: urma_poll_jfc failed during verification", w->id);
++                LOGE("worker %d jetty %u: urma_poll_jfc failed during verification", w->id, jet);
+                 goto fail;
+             }
+             if (n > 0) {
+                 if (cr.status != URMA_CR_SUCCESS) {
+-                    LOGE("worker %d: verification read completed with CR status %d", w->id, (int)cr.status);
++                    LOGE("worker %d jetty %u: verification read completed with CR status %d", w->id, jet,
++                         (int)cr.status);
+                     goto fail;
+                 }
+                 if (cr.user_ctx == BR_SYNC_MAGIC) {
+@@ -486,16 +617,17 @@
+                 continue;
+             }
+             if (br_now_ns() - t0 > BR_SYNC_TIMEOUT_NS) {
+-                LOGE("worker %d: verification read timed out after 10 s (seg %u, vidx %" PRIu64 ")", w->id, seg, vidx);
++                LOGE("worker %d jetty %u: verification read timed out after 10 s (seg %u, vidx %" PRIu64 ")", w->id,
++                     jet, seg, vidx);
+                 goto fail;
+             }
+             br_cpu_relax();
+         }
+-        if (br_value_check(w->buf, vs, g_remote.hello.seed, vidx, tmp) != 0) {
++        if (br_value_check(landing, vs, g_remote.hello.seed, vidx, tmp) != 0) {
+             (*fails)++;
+             if (*fails <= 4) {
+-                LOGE("worker %d: DATA MISMATCH seg=%u vidx=%" PRIu64 " remote_addr=0x%" PRIx64, w->id, seg, vidx,
+-                     src[0].addr);
++                LOGE("worker %d jetty %u: DATA MISMATCH seg=%u vidx=%" PRIu64 " remote_addr=0x%" PRIx64, w->id, jet,
++                     seg, vidx, src[0].addr);
+             }
+         }
+     }
+@@ -522,124 +654,248 @@
+     }
+ }
+ 
+-static void *worker_main(void *arg)
+-{
+-    worker_t *w = (worker_t *)arg;
+-    urma_cr_t cr[BR_POLL_CR_MAX];
++/* pin the worker and apply the NUMA memory policy; called first in the worker thread */
++static void worker_locality(worker_t *w)
++{
++    if (w->cpu >= 0) {
++        if (br_thread_set_affinity(&w->cpu, 1) != 0) {
++            LOGW("worker %d: failed to pin to cpu %d", w->id, w->cpu);
++            w->cpu = -1;
++        }
++    }
++    w->numa_node = -1;
++    if (g.numa == BR_NUMA_AUTO) {
++        if (w->cpu < 0) {
++            LOGI("worker %d: --numa auto without --cpus, memory policy left unchanged", w->id);
++        } else {
++            w->numa_node = br_numa_cpu_node(w->cpu);
++            if (w->numa_node < 0) {
++                LOGW("worker %d: NUMA node of cpu %d unknown, memory policy left unchanged", w->id, w->cpu);
++            } else if (br_mempolicy_set(&w->numa_node, 1) != 0) {
++                LOGW("worker %d: bind to NUMA node %d failed: %s", w->id, w->numa_node, strerror(errno));
++                w->numa_node = -1;
++            }
++        }
++    } else if (g.numa == BR_NUMA_INTERLEAVE) {
++        int nodes[BR_MAX_NUMA_NODES];
++        int n = br_numa_node_list(nodes, BR_MAX_NUMA_NODES);
++        if (n <= 1) {
++            LOGI("worker %d: %d NUMA node(s) found, interleave has no effect", w->id, n);
++        } else if (br_mempolicy_set(nodes, n) != 0) {
++            LOGW("worker %d: interleave memory policy failed: %s", w->id, strerror(errno));
++        } else {
++            LOGI("worker %d: memory interleaved over %d NUMA node(s)", w->id, n);
++        }
++    }
++    if (w->numa_node >= 0) {
++        LOGI("worker %d: pinned to cpu %d, memory bound to NUMA node %d", w->id, w->cpu, w->numa_node);
++    }
++}
++
++static uint64_t inflight_sum(const jet_state_t *js, uint32_t njet)
++{
++    uint64_t sum = 0;
++    uint32_t j;
++
++    for (j = 0; j < njet; j++) {
++        sum += js[j].inflight;
++    }
++    return sum;
++}
++
++/*
++ * Handle n completion records polled at time tc. jfixed >= 0: all CRs belong to that jetty
++ * (private JFC); otherwise the jetty is taken from user_ctx (shared JFC).
++ * Returns the number of WRs retired.
++ */
++static uint64_t process_crs(worker_t *w, jet_state_t *js, const urma_cr_t *cr, int n, int jfixed, uint64_t tc)
++{
+     const uint32_t batch = BR_BATCH;
+-    const uint32_t depth = g.qp_depth * BR_BATCH; /* == JFS depth */
+     const uint32_t cq_mod = g.cq_mod;
+     const uint32_t nslots = g.qp_depth;
+     const uint64_t nsecs = g_nsecs;
+-    uint32_t inflight = 0; /* WRs posted and not yet completed */
+-    uint64_t next_seq = 0; /* next batch to post */
+-    uint64_t done_seq = 0; /* first batch not yet completed */
++    bool rec = atomic_load_explicit(&g_recording, memory_order_relaxed) != 0;
++    uint64_t retired = 0;
++    int i;
++
++    for (i = 0; i < n; i++) {
++        uint64_t seq = cr[i].user_ctx & BR_CTX_SEQ_MASK;
++        uint32_t j = (jfixed >= 0) ? (uint32_t)jfixed : (uint32_t)(cr[i].user_ctx >> 56);
++        uint64_t new_done;
++        jet_state_t *s;
++
++        if (cr[i].status != URMA_CR_SUCCESS) {
++            worker_fail(w, 3, (uint64_t)cr[i].status, "completion record with error status");
++            return retired;
++        }
++        if (j >= w->njet) {
++            worker_fail(w, 4, cr[i].user_ctx, "completion record of an unknown jetty");
++            return retired;
++        }
++        s = &js[j];
++        /* in-order completion: the CR must be exactly the next batch of this jetty */
++        if (seq != s->done_seq || seq >= s->next_seq) {
++            worker_fail(w, 4, cr[i].user_ctx, "unexpected completion record (user_ctx out of order)");
++            return retired;
++        }
++        if (s->inflight < cq_mod) {
++            worker_fail(w, 5, cr[i].user_ctx, "completion accounting underflow");
++            return retired;
++        }
++        s->inflight -= cq_mod; /* every CR stands for cq_mod completed WRs */
++        retired += cq_mod;
++        new_done = (s->next_seq * batch - s->inflight) / batch;
++        while (s->done_seq < new_done) {
++            uint32_t slot = (uint32_t)(s->done_seq % nslots);
++            uint64_t lat = tc - w->t0[j * nslots + slot];
++            if (rec) {
++                uint64_t t_start = atomic_load_explicit(&g_t_start, memory_order_acquire);
++                uint64_t t_end = atomic_load_explicit(&g_t_end, memory_order_acquire);
++                if (tc >= t_start && tc < t_end) {
++                    uint64_t sec = (tc - t_start) / 1000000000ull;
++                    br_latbuf_add(&w->lat, lat);
++                    w->in_window++;
++                    if (sec < nsecs) {
++                        w->sec_cnt[sec]++;
++                        w->sec_sum[sec] += lat;
++                    }
++                }
++            }
++            s->done_seq++;
++        }
++    }
++    return retired;
++}
++
++static void *worker_main(void *arg)
++{
++    worker_t *w = (worker_t *)arg;
++    urma_cr_t cr[BR_POLL_CR_MAX];
++    jet_state_t js[BR_MAX_JPT];
++    const uint32_t batch = BR_BATCH;
++    const uint32_t depth = g.qp_depth * BR_BATCH; /* == JFS depth of every jetty */
++    const uint32_t nslots = g.qp_depth;
++    const uint32_t njet = w->njet;
++    uint32_t next_jet = 0;
+     uint64_t next_release = 0;
+     uint64_t stop_seen_ns = 0;
+-
+-    if (w->cpu >= 0) {
+-        cpu_set_t set;
+-        CPU_ZERO(&set);
+-        CPU_SET(w->cpu, &set);
+-        if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) {
+-            LOGW("worker %d: failed to pin to cpu %d", w->id, w->cpu);
+-        }
+-    }
+-    pthread_barrier_wait(&g_barrier);
++    uint64_t inflight;
++    uint32_t j;
++
++    worker_locality(w);
++    (void)memset(js, 0, sizeof(js));
++    if (worker_resources(w) != 0) {
++        worker_fail(w, BR_ERR_INIT, 0, "resource creation failed");
++        atomic_store(&w->init_done, 1);
++        return NULL;
++    }
++    atomic_store(&w->init_done, 1);
++    /* released by main once every worker is connected and checked (or told to give up) */
++    while (!atomic_load_explicit(&g_go, memory_order_acquire)) {
++        if (atomic_load_explicit(&g_stop, memory_order_relaxed)) {
++            goto out;
++        }
++        br_cpu_relax();
++    }
+     next_release = br_now_ns();
+ 
+-    while (!(atomic_load_explicit(&g_stop, memory_order_relaxed) && inflight == 0)) {
++    while (!(atomic_load_explicit(&g_stop, memory_order_relaxed) && inflight_sum(js, njet) == 0)) {
+         bool idle = true;
+-        int n;
+-        int i;
+ 
+         if (atomic_load_explicit(&g_stop, memory_order_relaxed) && stop_seen_ns == 0) {
+             stop_seen_ns = br_now_ns();
+         }
+-        /* ---- post: keep the JFS filled up to depth ---- */
+-        while (!atomic_load_explicit(&g_stop, memory_order_relaxed) && inflight + batch <= depth) {
+-            uint32_t slot = (uint32_t)(next_seq % nslots);
+-            urma_jfs_wr_t *bad = NULL;
+-            urma_status_t ret;
+-            uint64_t t0;
+-            uint64_t t1;
+-
+-            if (g_rate_interval_ns != 0) {
+-                uint64_t now = br_now_ns();
+-                if (now < next_release) {
+-                    break; /* not yet released, poll meanwhile */
++        /* ---- post: keep the JFS of every jetty filled up to depth ---- */
++        if (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
++            for (;;) {
++                uint32_t posted_round = 0;
++
++                for (j = 0; j < njet; j++) {
++                    uint32_t jet = next_jet;
++                    jet_state_t *s = &js[jet];
++                    urma_jfs_wr_t *bad = NULL;
++                    urma_status_t ret;
++                    uint64_t t0;
++                    uint64_t t1;
++
++                    next_jet = (next_jet + 1) % njet;
++                    if (s->inflight + batch > depth) {
++                        continue;
++                    }
++                    if (g_rate_interval_ns != 0) {
++                        uint64_t now = br_now_ns();
++                        if (now < next_release) {
++                            goto do_poll; /* not yet released, poll meanwhile */
++                        }
++                        if (next_release + g_rate_interval_ns < now) {
++                            w->missed_release++; /* fell behind the target rate */
++                            next_release = now;
++                        }
++                        next_release += g_rate_interval_ns;
++                    }
++                    prepare_batch(w, jet * nslots + (uint32_t)(s->next_seq % nslots), s->next_seq, jet);
++                    t0 = br_now_ns();
++                    ret = urma_post_jetty_send_wr(w->jets[jet].jetty,
++                                                  &w->wr[(jet * nslots + (uint32_t)(s->next_seq % nslots)) * batch],
++                                                  &bad);
++                    t1 = br_now_ns();
++                    w->post_ns += t1 - t0;
++                    if (ret != URMA_SUCCESS) {
++                        /* cannot happen while inflight + batch <= depth: fail fast */
++                        worker_fail(w, 1, (uint64_t)(int64_t)ret, "urma_post_jetty_send_wr failed");
++                        goto out;
++                    }
++                    w->t0[jet * nslots + (uint32_t)(s->next_seq % nslots)] = t0;
++                    s->inflight += batch;
++                    s->next_seq++;
++                    w->posted++;
++                    posted_round++;
++                    idle = false;
+                 }
+-                if (next_release + g_rate_interval_ns < now) {
+-                    w->missed_release++; /* fell behind the target rate */
+-                    next_release = now;
++                if (posted_round == 0 || atomic_load_explicit(&g_stop, memory_order_relaxed)) {
++                    break; /* every JFS is full (or stop): poll for completions */
+                 }
+-                next_release += g_rate_interval_ns;
+-            }
+-            prepare_batch(w, slot, next_seq);
+-            t0 = br_now_ns();
+-            ret = urma_post_jetty_send_wr(w->j.jetty, &w->wr[slot * batch], &bad);
+-            t1 = br_now_ns();
+-            w->post_ns += t1 - t0;
+-            if (ret != URMA_SUCCESS) {
+-                /* cannot happen while inflight + batch <= depth: fail fast */
+-                worker_fail(w, 1, (uint64_t)(int64_t)ret, "urma_post_jetty_send_wr failed");
++            }
++        }
++
++do_poll:
++        /* ---- poll completions ---- */
++        if (w->share_jfc) {
++            int n = urma_poll_jfc(w->jets[0].jfc, BR_POLL_CR_MAX, cr);
++            if (n < 0) {
++                worker_fail(w, 2, 0, "urma_poll_jfc failed");
+                 goto out;
+             }
+-            w->t0[slot] = t0;
+-            inflight += batch;
+-            next_seq++;
+-            w->posted++;
+-            idle = false;
+-        }
+-
+-        /* ---- poll completions ---- */
+-        n = urma_poll_jfc(w->j.jfc, BR_POLL_CR_MAX, cr);
+-        if (n < 0) {
+-            worker_fail(w, 2, 0, "urma_poll_jfc failed");
+-            goto out;
+-        }
+-        if (n > 0) {
+-            uint64_t tc = br_now_ns();
+-            uint64_t new_done;
+-            bool rec;
+-
+-            idle = false;
+-            for (i = 0; i < n; i++) {
+-                if (cr[i].status != URMA_CR_SUCCESS) {
+-                    worker_fail(w, 3, (uint64_t)cr[i].status, "completion record with error status");
++            if (n > 0) {
++                (void)process_crs(w, js, cr, n, -1, br_now_ns());
++                if (atomic_load(&w->failed) != 0) {
+                     goto out;
+                 }
+-                if (cr[i].user_ctx < done_seq || cr[i].user_ctx >= next_seq) {
+-                    worker_fail(w, 4, cr[i].user_ctx, "unexpected completion record (user_ctx out of range)");
++                idle = false;
++            }
++        } else {
++            for (j = 0; j < njet; j++) {
++                int n = urma_poll_jfc(w->jets[j].jfc, BR_POLL_CR_MAX, cr);
++                if (n < 0) {
++                    worker_fail(w, 2, 0, "urma_poll_jfc failed");
+                     goto out;
+                 }
+-                if (inflight < cq_mod) {
+-                    worker_fail(w, 5, cr[i].user_ctx, "completion accounting underflow");
+-                    goto out;
++                if (n > 0) {
++                    (void)process_crs(w, js, cr, n, (int)j, br_now_ns());
++                    if (atomic_load(&w->failed) != 0) {
++                        goto out;
++                    }
++                    idle = false;
+                 }
+-                inflight -= cq_mod; /* every CR stands for cq_mod completed WRs */
+-            }
+-            new_done = (next_seq * batch - inflight) / batch; /* in-order completion */
+-            rec = atomic_load_explicit(&g_recording, memory_order_relaxed) != 0;
+-            while (done_seq < new_done) {
+-                uint32_t slot = (uint32_t)(done_seq % nslots);
+-                uint64_t lat = tc - w->t0[slot];
+-                if (rec) {
+-                    uint64_t t_start = atomic_load_explicit(&g_t_start, memory_order_acquire);
+-                    uint64_t t_end = atomic_load_explicit(&g_t_end, memory_order_acquire);
+-                    if (tc >= t_start && tc < t_end) {
+-                        uint64_t sec = (tc - t_start) / 1000000000ull;
+-                        br_latbuf_add(&w->lat, lat);
+-                        w->in_window++;
+-                        if (sec < nsecs) {
+-                            w->sec_cnt[sec]++;
+-                            w->sec_sum[sec] += lat;
+-                        }
+-                    }
+-                }
+-                done_seq++;
+-            }
+-            w->completed = done_seq;
++            }
++        }
++        inflight = inflight_sum(js, njet);
++        {
++            uint64_t done = 0;
++            for (j = 0; j < njet; j++) {
++                done += js[j].done_seq;
++            }
++            w->completed = done;
+         }
+ 
+         if (idle) {
+@@ -658,7 +914,13 @@
+     }
+ 
+ out:
+-    w->completed = done_seq;
++    {
++        uint64_t done = 0;
++        for (j = 0; j < njet; j++) {
++            done += js[j].done_seq;
++        }
++        w->completed = done;
++    }
+     return NULL;
+ }
+ 
+@@ -675,7 +937,7 @@
+     (void)memset(&req, 0, sizeof(req));
+     req.magic = BR_PROTO_MAGIC;
+     req.version = BR_PROTO_VERSION;
+-    req.jetty_cnt = g.threads;
++    req.jetty_cnt = g_total_jettys; /* threads x jettys-per-thread */
+     if (br_tcp_send_all(fd, &req, sizeof(req)) != 0 || br_tcp_recv_all(fd, &r->hello, sizeof(r->hello)) != 0) {
+         LOGE("failed to exchange request/hello with the target: %s", strerror(errno));
+         return -1;
+@@ -684,7 +946,7 @@
+         LOGE("bad hello from target (magic 0x%x version %u)", r->hello.magic, r->hello.version);
+         return -1;
+     }
+-    if (r->hello.seg_cnt == 0 || r->hello.jetty_cnt != g.threads || r->hello.value_size == 0 ||
++    if (r->hello.seg_cnt == 0 || r->hello.jetty_cnt != g_total_jettys || r->hello.value_size == 0 ||
+         r->hello.seg_size < r->hello.value_size || r->hello.trans_mode > UINT16_MAX || r->hello.tp_type > 256) {
+         LOGE("inconsistent hello: seg_cnt=%u jetty_cnt=%u value_size=%u seg_size=%" PRIu64, r->hello.seg_cnt,
+              r->hello.jetty_cnt, r->hello.value_size, r->hello.seg_size);
+@@ -764,11 +1026,11 @@
+     per_thread_qps(&lo, &hi, r->win_s);
+     (void)fprintf(out, "==== urma batch read: result ====\n");
+     (void)fprintf(out,
+-        "config: dev=%s trans_mode=0x%x tp_type=%u threads=%u qp_depth=%u cq_mod=%u batch=%d value_size=%u "
+-        "hot_segs=%u(%.0f GiB) warmup=%us duration=%us rate=%s\n",
+-        g.dev, (unsigned)g_dev.trans_mode, (unsigned)g_dev.tp_type, (unsigned)g.threads, (unsigned)g.qp_depth,
+-        (unsigned)g.cq_mod, BR_BATCH, vs, (unsigned)g.hot_segs,
+-        (double)g.hot_segs * (double)g_remote.hello.seg_size / (double)BR_GB, (unsigned)g.warmup_s,
++        "config: dev=%s trans_mode=0x%x tp_type=%u threads=%u jettys_per_thread=%u share_jfc=%s numa=%s qp_depth=%u "
++        "cq_mod=%u batch=%d value_size=%u hot_segs=%u(%.0f GiB) warmup=%us duration=%us rate=%s\n",
++        g.dev, (unsigned)g_dev.trans_mode, (unsigned)g_dev.tp_type, (unsigned)g.threads, (unsigned)g.njet,
++        g.share_jfc ? "yes" : "no", numa_name(g.numa), (unsigned)g.qp_depth, (unsigned)g.cq_mod, BR_BATCH, vs,
++        (unsigned)g.hot_segs, (double)g.hot_segs * (double)g_remote.hello.seg_size / (double)BR_GB, (unsigned)g.warmup_s,
+         (unsigned)g.duration_s, (g.target_qps > 0) ? "open-loop" : "closed-loop");
+     (void)fprintf(out, "window: %.3f s, batches=%" PRIu64 ", worker_errors=%u, verify_fail=%" PRIu64 "\n", r->win_s,
+                   r->batches, (unsigned)g_errors, r->verify_fail);
+@@ -797,17 +1059,17 @@
+ 
+     if (ftell(csv) == 0) {
+         (void)fprintf(csv,
+-            "time,dev,trans_mode,tp_type,threads,qp_depth,cq_mod,batch,value_size,hot_segs,hot_gib,warmup_s,"
+-            "duration_s,target_qps,batches,qps,value_ops,gib_s,gbps,avg_us,p50_us,p90_us,p95_us,p99_us,p999_us,"
+-            "min_us,max_us,post_us,verify_fail,errors\n");
++            "time,dev,trans_mode,tp_type,threads,jettys_per_thread,share_jfc,numa,qp_depth,cq_mod,batch,value_size,"
++            "hot_segs,hot_gib,warmup_s,duration_s,target_qps,batches,qps,value_ops,gib_s,gbps,avg_us,p50_us,p90_us,"
++            "p95_us,p99_us,p999_us,min_us,max_us,post_us,verify_fail,errors\n");
+     }
+     (void)fprintf(csv,
+-        "%u,%s,%u,%u,%u,%u,%u,%d,%u,%u,%.1f,%u,%u,%.2f,%" PRIu64 ",%.2f,%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+-        "%.3f,%.3f,%.3f,%.3f,%" PRIu64 ",%u\n",
++        "%u,%s,%u,%u,%u,%u,%u,%s,%u,%u,%d,%u,%u,%.1f,%u,%u,%.2f,%" PRIu64 ",%.2f,%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,"
++        "%.3f,%.3f,%.3f,%.3f,%.3f,%" PRIu64 ",%u\n",
+         (unsigned)time(NULL), g.dev, (unsigned)g_dev.trans_mode, (unsigned)g_dev.tp_type, (unsigned)g.threads,
+-        (unsigned)g.qp_depth, (unsigned)g.cq_mod, BR_BATCH, vs, (unsigned)g.hot_segs,
+-        (double)g.hot_segs * (double)g_remote.hello.seg_size / (double)BR_GB, (unsigned)g.warmup_s,
+-        (unsigned)g.duration_s, g.target_qps, r->batches, qps, qps * BR_BATCH,
++        (unsigned)g.njet, g.share_jfc ? 1 : 0, numa_name(g.numa), (unsigned)g.qp_depth, (unsigned)g.cq_mod, BR_BATCH,
++        vs, (unsigned)g.hot_segs, (double)g.hot_segs * (double)g_remote.hello.seg_size / (double)BR_GB,
++        (unsigned)g.warmup_s, (unsigned)g.duration_s, g.target_qps, r->batches, qps, qps * BR_BATCH,
+         qps * bytes_per_batch / (double)BR_GB, qps * bytes_per_batch * 8 / 1e9, r->st->avg_ns / 1e3,
+         r->st->p50_ns / 1e3, r->st->p90_ns / 1e3, r->st->p95_ns / 1e3, r->st->p99_ns / 1e3, r->st->p999_ns / 1e3,
+         (double)r->st->min_ns / 1e3, (double)r->st->max_ns / 1e3, post_us, r->verify_fail, (unsigned)g_errors);
+@@ -852,11 +1114,7 @@
+     int ncpus = 0;
+     int fd = -1;
+     bool dev_opened = false;
+-    uint32_t nworkers = 0; /* workers handed to worker_init() */
+     uint32_t nthreads = 0; /* worker threads created and not yet joined */
+-    uint32_t jfs_depth;
+-    uint32_t jfc_depth;
+-    uint32_t lat_cap;
+     uint32_t i;
+     int t;
+     int rc = EXIT_FAILURE;
+@@ -872,6 +1130,7 @@
+     uint64_t posted_total = 0;
+     uint64_t completed_total = 0;
+     double win_s = 0;
++    uint32_t k;
+ 
+     (void)memset(&st, 0, sizeof(st));
+     (void)memset(&res, 0, sizeof(res));
+@@ -885,15 +1144,19 @@
+     signal(SIGPIPE, SIG_IGN);
+ 
+     g_nsecs = g.duration_s + 2;
+-    jfs_depth = g.qp_depth * BR_BATCH;
+-    /* CRs in flight per JFC <= qp_depth * (33 / cq_mod); keep 2x headroom */
+-    jfc_depth = g.qp_depth * (BR_BATCH / g.cq_mod) * 2;
+-    if (jfc_depth < 64) {
+-        jfc_depth = 64;
+-    }
+-    lat_cap = g.max_samples / g.threads;
+-    if (lat_cap == 0) {
+-        lat_cap = 1;
++    g_total_jettys = g.threads * g.njet;
++    g_jfs_depth = g.qp_depth * BR_BATCH;
++    /*
++     * CRs in flight per JFC <= (jettys per JFC) x qp_depth x (33 / cq_mod); keep 2x headroom.
++     * A shared JFC carries the completions of all the jettys of one worker.
++     */
++    g_jfc_depth = (g.share_jfc ? g.njet : 1) * g.qp_depth * (BR_BATCH / g.cq_mod) * 2;
++    if (g_jfc_depth < 64) {
++        g_jfc_depth = 64;
++    }
++    g_lat_cap = g.max_samples / g.threads;
++    if (g_lat_cap == 0) {
++        g_lat_cap = 1;
+     }
+ 
+     if (g.cpus != NULL) {
+@@ -906,6 +1169,9 @@
+             (void)fprintf(stderr, "bad --cpus list '%s'\n", g.cpus);
+             goto out;
+         }
++    }
++    if (g.numa == BR_NUMA_AUTO && ncpus == 0) {
++        LOGI("--numa auto needs --cpus: workers are not pinned, memory policy left unchanged");
+     }
+ 
+     /* ---- out-of-band: fetch the pool description from the target ---- */
+@@ -930,78 +1196,134 @@
+     }
+     dev_opened = true;
+     br_dev_dump(&g_dev);
+-    if (jfs_depth > g_dev.attr.dev_cap.max_jfs_depth) {
+-        LOGE("JFS depth %u (qp_depth %u x %d) exceeds device max_jfs_depth %u", jfs_depth, (unsigned)g.qp_depth,
++    if (g_jfs_depth > g_dev.attr.dev_cap.max_jfs_depth) {
++        LOGE("JFS depth %u (qp_depth %u x %d) exceeds device max_jfs_depth %u", g_jfs_depth, (unsigned)g.qp_depth,
+              BR_BATCH, g_dev.attr.dev_cap.max_jfs_depth);
+         goto out;
+     }
+-    LOGI("jfs_depth=%u jfc_depth=%u per jetty, %u worker(s)", jfs_depth, jfc_depth, (unsigned)g.threads);
+-
+-    /* ---- per-worker resources: imported hot segs + jetty + local buffer ---- */
++    if (g_total_jettys > g_dev.attr.dev_cap.max_jetty) {
++        LOGE("%u jettys (threads %u x jettys-per-thread %u) exceed device max_jetty %u", g_total_jettys,
++             (unsigned)g.threads, (unsigned)g.njet, g_dev.attr.dev_cap.max_jetty);
++        goto out;
++    }
++    LOGI("jfs_depth=%u per jetty, jfc_depth=%u per %s, %u worker(s) x %u jetty(s) = %u jetty(s), jfc sharing %s",
++         g_jfs_depth, g_jfc_depth, g.share_jfc ? "worker group" : "jetty", (unsigned)g.threads, (unsigned)g.njet,
++         (unsigned)g_total_jettys, g.share_jfc ? "on" : "off");
++
++    /* ---- start the workers: each creates its own jettys and buffer on its own node ---- */
+     ws = (worker_t *)calloc(g.threads, sizeof(worker_t));
+     bufs = (br_latbuf_t *)calloc(g.threads, sizeof(br_latbuf_t));
+     if (ws == NULL || bufs == NULL) {
+         goto out;
+     }
+     g_workers = ws;
++    atomic_store(&g_stop, 0);
++    atomic_store(&g_go, 0);
++    atomic_store(&g_recording, 0);
++    atomic_store(&g_t_start, 0);
++    atomic_store(&g_t_end, UINT64_MAX);
+     for (i = 0; i < g.threads; i++) {
+         ws[i].id = (int)i;
+         ws[i].cpu = (cpus != NULL) ? cpus[i % (uint32_t)ncpus] : -1;
++        ws[i].njet = g.njet;
++        ws[i].share_jfc = g.share_jfc;
++        atomic_init(&ws[i].init_done, 0);
+         br_rng_seed(&ws[i].rng, br_random_seed());
+-        nworkers = i + 1;
+-        if (worker_init(&ws[i], jfs_depth, jfc_depth, lat_cap) != 0) {
+-            LOGE("worker %u initialisation failed", i);
+-            goto out;
+-        }
+-    }
+-    LOGI("%u worker(s) ready, connecting %u jetty pair(s)", (unsigned)g.threads, (unsigned)g.threads);
++        if (pthread_create(&ws[i].tid, NULL, worker_main, &ws[i]) != 0) {
++            LOGE("pthread_create(worker %u) failed", i);
++            break;
++        }
++        nthreads = i + 1;
++    }
++    if (nthreads != g.threads) {
++        atomic_store(&g_stop, 1);
++    }
++    /* wait until every worker either built its resources or gave up */
++    for (;;) {
++        uint32_t ready = 0;
++        for (i = 0; i < nthreads; i++) {
++            ready += (uint32_t)atomic_load_explicit(&ws[i].init_done, memory_order_acquire);
++        }
++        if (ready == nthreads) {
++            break;
++        }
++        usleep(200);
++    }
++    if (nthreads != g.threads) {
++        goto out_run; /* the workers already created exit on g_stop without being released */
++    }
++    for (i = 0; i < g.threads; i++) {
++        if (atomic_load(&ws[i].failed) != 0) {
++            LOGE("worker %u could not create its resources", i);
++            atomic_store(&g_stop, 1);
++            goto out_run;
++        }
++    }
++    LOGI("%u worker(s) ready with %u jetty(s) in total, connecting them to the target", (unsigned)g.threads,
++         (unsigned)g_total_jettys);
+ 
+     /* ---- connection: both sides bind their own jetty to the peer's one ---- */
+-    cids = (br_wire_jetty_t *)calloc(g.threads, sizeof(br_wire_jetty_t));
++    cids = (br_wire_jetty_t *)calloc(g_total_jettys, sizeof(br_wire_jetty_t));
+     if (cids == NULL) {
+         goto out;
+     }
+     for (i = 0; i < g.threads; i++) {
+-        br_wire_jetty_from_id(&ws[i].j.jetty->jetty_id, &cids[i]);
++        for (k = 0; k < g.njet; k++) {
++            br_wire_jetty_from_id(&ws[i].jets[k].jetty->jetty_id, &cids[i * g.njet + k]);
++        }
+     }
+     /* The target binds its side as soon as it has our ids; we bind ours concurrently. */
+-    if (br_tcp_send_all(fd, cids, (size_t)g.threads * sizeof(br_wire_jetty_t)) != 0) {
++    if (br_tcp_send_all(fd, cids, (size_t)g_total_jettys * sizeof(br_wire_jetty_t)) != 0) {
+         LOGE("failed to send jetty ids: %s", strerror(errno));
+-        goto out;
++        atomic_store(&g_stop, 1);
++        goto out_run;
+     }
+     for (i = 0; i < g.threads; i++) {
+-        urma_jetty_id_t rid;
+-        br_jetty_id_from_wire(&g_remote.jettys[i], &rid);
+-        if (br_jetty_connect(&g_dev, &ws[i].j, &rid, &g_token) != 0) {
+-            LOGE("connect of jetty %u to the target failed", i);
+-            goto out;
++        for (k = 0; k < g.njet; k++) {
++            urma_jetty_id_t rid;
++            br_jetty_id_from_wire(&g_remote.jettys[i * g.njet + k], &rid);
++            if (br_jetty_connect(&g_dev, &ws[i].jets[k], &rid, &g_token) != 0) {
++                LOGE("connect of jetty %u of worker %u to the target failed", k, i);
++                atomic_store(&g_stop, 1);
++                goto out_run;
++            }
+         }
+     }
+     {
+         char ans = 0;
+         if (br_tcp_recv_all(fd, &ans, 1) != 0 || ans != BR_ANS_OK) {
+             LOGE("target could not bind its side (answer '%c')", ans);
+-            goto out;
+-        }
+-    }
+-    LOGI("all jetty pair(s) connected");
+-
+-    /* ---- data path check before the run ---- */
++            atomic_store(&g_stop, 1);
++            goto out_run;
++        }
++    }
++    LOGI("all %u jetty pair(s) connected", (unsigned)g_total_jettys);
++
++    /* the WR templates were built before the connect: re-arm them with the remote jetty */
++    for (i = 0; i < g.threads; i++) {
++        template_init(&ws[i]);
++    }
++
++    /* ---- data path check before the run: every jetty reads 16 values ---- */
+     if (g.precheck) {
+         uint64_t fails = 0;
+         for (i = 0; i < g.threads; i++) {
+-            if (sync_read_check(&ws[i], 16, &fails) != 0 || fails != 0) {
+-                LOGE("precheck failed on worker %u (%" PRIu64 " mismatches)", i, fails);
+-                goto out;
+-            }
+-        }
+-        LOGI("precheck passed: every worker read 16 values with the correct content");
++            for (k = 0; k < g.njet; k++) {
++                if (sync_read_check(&ws[i], k, 16, &fails) != 0 || fails != 0) {
++                    LOGE("precheck failed on worker %u jetty %u (%" PRIu64 " mismatches)", i, k, fails);
++                    atomic_store(&g_stop, 1);
++                    goto out_run;
++                }
++            }
++        }
++        LOGI("precheck passed: every jetty read 16 values with the correct content");
+     }
+     {
+         char cmd = BR_CMD_READY;
+         if (br_tcp_send_all(fd, &cmd, 1) != 0) {
+             LOGE("target lost");
+-            goto out;
++            atomic_store(&g_stop, 1);
++            goto out_run;
+         }
+     }
+ 
+@@ -1010,33 +1332,15 @@
+         g_rate_interval_ns = (uint64_t)((double)g.threads * 1e9 / g.target_qps);
+         if (g_rate_interval_ns == 0) {
+             LOGE("--target-qps is too high");
+-            goto out;
+-        }
+-    }
+-    atomic_store(&g_stop, 0);
+-    atomic_store(&g_recording, 0);
+-    atomic_store(&g_t_start, 0);
+-    atomic_store(&g_t_end, UINT64_MAX);
+-    if (pthread_barrier_init(&g_barrier, NULL, g.threads + 1) != 0) {
+-        goto out;
+-    }
+-    for (i = 0; i < g.threads; i++) {
+-        if (pthread_create(&ws[i].tid, NULL, worker_main, &ws[i]) != 0) {
+-            LOGE("pthread_create(worker %u) failed", i);
+-            break;
+-        }
+-        nthreads = i + 1;
+-    }
+-    if (nthreads != g.threads) {
+-        atomic_store(&g_stop, 1);
+-        pthread_barrier_wait(&g_barrier); /* release the threads already running */
+-        goto out_run;
++            atomic_store(&g_stop, 1);
++            goto out_run;
++        }
+     }
+     LOGI("starting: %u worker(s), warmup %u s, measurement %u s", (unsigned)g.threads, (unsigned)g.warmup_s,
+          (unsigned)g.duration_s);
+     run_started = true;
+     t0 = br_now_ns();
+-    pthread_barrier_wait(&g_barrier);
++    atomic_store(&g_go, 1); /* releases every worker */
+     if (g.warmup_s != 0) {
+         (void)br_sleep_until_ns(t0 + (uint64_t)g.warmup_s * 1000000000ull);
+     }
+@@ -1067,7 +1371,6 @@
+         }
+     }
+     nthreads = 0;
+-    (void)pthread_barrier_destroy(&g_barrier);
+     if (!run_started) {
+         goto out; /* run never started */
+     }
+@@ -1091,7 +1394,7 @@
+     /* ---- post verification: read N values through urma and compare ---- */
+     if (g.verify != 0) {
+         uint64_t fails = 0;
+-        if (sync_read_check(&ws[0], g.verify, &fails) != 0) {
++        if (sync_read_check(&ws[0], 0, g.verify, &fails) != 0) {
+             LOGE("post-run verification could not complete");
+             g_errors++;
+         }
+@@ -1099,7 +1402,8 @@
+         if (fails != 0) {
+             g_errors++;
+         }
+-        LOGI("post-run verification: %u values read on worker 0, %" PRIu64 " mismatch(es)", (unsigned)g.verify, fails);
++        LOGI("post-run verification: %u values read on worker 0 jetty 0, %" PRIu64 " mismatch(es)", (unsigned)g.verify,
++             fails);
+     }
+     if (missed != 0) {
+         LOGW("open loop: %" PRIu64 " rate slot(s) missed, the target rate was not sustained", missed);
+@@ -1132,7 +1436,7 @@
+         (void)pthread_join(ws[i].tid, NULL);
+     }
+     if (ws != NULL) {
+-        for (i = 0; i < nworkers; i++) {
++        for (i = 0; i < g.threads; i++) {
+             worker_destroy(&ws[i]);
+         }
+     }
+--- a/src/urma_br_target.c
++++ b/src/urma_br_target.c
+@@ -17,6 +17,7 @@
+ #endif
+ #include <getopt.h>
+ #include <inttypes.h>
++#include <limits.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <stdatomic.h>
+@@ -44,12 +45,14 @@
+     uint64_t pool_size; /* 0 = segs x seg_size; otherwise total pool bytes */
+     uint32_t value_size;
+     uint32_t jettys;
++    uint32_t jettys_per_jfc; /* 0 = every jetty shares one jfce/jfc/jfr */
+     uint32_t jfs_depth;
+     uint16_t port;
+     uint64_t seed;
+     int huge_mode;
+     int fill_mode; /* BR_FILL_FULL / TOUCH / NONE */
+     uint32_t fill_threads;
++    const char *fill_cpus; /* CPU list of the fill threads (implies NUMA-aware fill) */
+     const char *numa;
+     bool non_pin;
+     bool lock_mem;
+@@ -67,6 +70,9 @@
+     urma_token_t token;
+     urma_target_seg_t **tsegs;
+     br_jetty_t *jettys;
++    uint32_t njettys;     /* jettys created so far (cleanup bookkeeping) */
++    br_jetty_grp_t *grps; /* one jfce/jfc/jfr per group of jettys */
++    uint32_t ngrps;       /* groups opened so far (cleanup bookkeeping) */
+     int listen_fd;
+ } tgt_state_t;
+ 
+@@ -80,12 +86,26 @@
+     uint64_t touch_stride; /* one byte written per page in touch mode */
+     int fill_mode;
+     bool lock_mem;
++    /* --numa local: fill threads are pinned per NUMA node and every node owns a slice of the pool */
++    uint32_t nnodes;            /* 0 = not NUMA-aware */
++    int node_ids[BR_MAX_NUMA_NODES]; /* [nnodes]: node ids, index = slice */
++    int node_of_thread[256];    /* node each fill thread is pinned to */
++    int cpu_of_thread[256];      /* cpu each fill thread is pinned to, -1 = not pinned */
++    uint64_t *chunk_lo;         /* [nnodes]: first chunk of each node's slice */
++    uint64_t *chunk_hi;         /* [nnodes]: one past the last chunk */
++    atomic_ullong *chunk_next;  /* [nnodes]: work cursor of each node's slice */
++    atomic_uint bind_failures;
+     atomic_ullong next_chunk;
+     atomic_ullong bytes_done;
+     atomic_uint threads_done;
+     atomic_int mlock_err;
+ } fill_shared_t;
+ 
++typedef struct fill_arg {
++    fill_shared_t *fs;
++    uint32_t idx;
++} fill_arg_t;
++
+ static volatile sig_atomic_t g_term;
+ static volatile sig_atomic_t g_term_sig;
+ 
+@@ -118,6 +138,11 @@
+         return URMA_UTP;
+     }
+     return -2;
++}
++
++static bool numa_is_local(const char *policy)
++{
++    return policy != NULL && strcmp(policy, "local") == 0;
+ }
+ 
+ static void usage(const char *prog)
+@@ -140,18 +165,28 @@
+         "  -s, --value-size N      bytes per value (default 2048)\n"
+         "      --seed N            PRNG seed of the pool, 0 = random (default 0)\n"
+         "      --hugepage MODE     none | thp | 2m | 1g (default thp)\n"
+-        "      --numa POLICY       default | interleave | node:N (default default)\n"
++        "      --numa POLICY       default   : kernel default (first touch, unpinned)\n"
++        "                          interleave: spread every allocation over all nodes\n"
++        "                          node:N    : bind the whole pool to node N\n"
++        "                          local     : NUMA-aware fill: fill threads are pinned per node,\n"
++        "                                      each node fills its own 1/N slice of the pool with\n"
++        "                                      local memory (balanced and fast on multi-socket boxes)\n"
+         "      --fill-mode MODE    full  = generate all values with xoshiro (verifiable, default)\n"
+         "                          touch = only touch one byte per page (fast, content is NOT random;\n"
+         "                                  client auto-skips content checks)\n"
+         "                          none  = no touching at all (fastest; pages stay shared/zero)\n"
+         "      --fill-threads N    threads used for fill / touch (default 32)\n"
++        "      --fill-cpus LIST    pin fill thread i to LIST[i %% n] and bind its memory to the NUMA node of\n"
++        "                          that cpu, e.g. \"0-15,32-47\" (implies the NUMA-aware fill of --numa local)\n"
+         "      --no-mlock          do not mlock() the pool (mlock keeps it resident)\n"
+         "      --non-pin           register with URMA non-pinned flag (needs dev feature non_pin)\n"
+         "      --force             start even if MemAvailable looks too small\n"
+         "\n"
+         "Read service\n"
+-        "  -j, --jettys N          pre-created jetty count, must be >= client --threads (default 16)\n"
++        "  -j, --jettys N          pre-created jetty count, must be >= client threads x jettys-per-thread\n"
++        "                          (default 16)\n"
++        "      --jettys-per-jfc N   N jettys share one jfce/jfc/jfr; 0 = all jettys share ONE jfc (default 0),\n"
++        "                          1 = every jetty has its own jfce/jfc/jfr\n"
+         "  -T, --jfs-depth N       JFS depth of each jetty (default 264 = 8 batches x 33)\n"
+         "  -p, --port N            out-of-band TCP port (default 18515)\n"
+         "      --exit-on-disconnect  terminate after the first client disconnects\n"
+@@ -178,10 +213,12 @@
+         { "hugepage", required_argument, NULL, 1001 },
+         { "numa", required_argument, NULL, 1002 },
+         { "fill-threads", required_argument, NULL, 1003 },
++        { "fill-cpus", required_argument, NULL, 1011 },
+         { "no-mlock", no_argument, NULL, 1004 },
+         { "non-pin", no_argument, NULL, 1005 },
+         { "force", no_argument, NULL, 1006 },
+         { "jettys", required_argument, NULL, 'j' },
++        { "jettys-per-jfc", required_argument, NULL, 1010 },
+         { "jfs-depth", required_argument, NULL, 'T' },
+         { "port", required_argument, NULL, 'p' },
+         { "exit-on-disconnect", no_argument, NULL, 1007 },
+@@ -204,6 +241,7 @@
+     c->fill_mode = BR_FILL_FULL;
+     c->value_size = 2048;
+     c->jettys = 16;
++    c->jettys_per_jfc = 0; /* all jettys share one jfce/jfc/jfr */
+     c->jfs_depth = 8 * BR_BATCH;
+     c->port = 18515;
+     c->seed = 0;
+@@ -282,6 +320,9 @@
+         case 1003:
+             c->fill_threads = (uint32_t)strtoul(optarg, NULL, 0);
+             break;
++        case 1011: /* --fill-cpus */
++            c->fill_cpus = optarg;
++            break;
+         case 1004:
+             c->lock_mem = false;
+             break;
+@@ -293,6 +334,9 @@
+             break;
+         case 'j':
+             c->jettys = (uint32_t)strtoul(optarg, NULL, 0);
++            break;
++        case 1010: /* --jettys-per-jfc */
++            c->jettys_per_jfc = (uint32_t)strtoul(optarg, NULL, 0);
+             break;
+         case 'T':
+             c->jfs_depth = (uint32_t)strtoul(optarg, NULL, 0);
+@@ -313,8 +357,14 @@
+         }
+     }
+     if (optind != argc || c->dev == NULL || c->segs == 0 || c->value_size == 0 || c->seg_size < c->value_size ||
+-        c->jettys == 0 || c->jfs_depth == 0 || c->fill_threads == 0 || c->priority < -1 || c->trans_mode == -2 ||
+-        c->tp_type == -2) {
++        c->jettys == 0 || c->jettys_per_jfc > c->jettys || c->jfs_depth == 0 || c->fill_threads == 0 ||
++        c->fill_threads > 256 || c->priority < -1 || c->trans_mode == -2 || c->tp_type == -2 ||
++        c->numa == NULL) {
++        return -1;
++    }
++    if (!numa_is_local(c->numa) && strcmp(c->numa, "default") != 0 && strcmp(c->numa, "interleave") != 0 &&
++        strncmp(c->numa, "node:", 5) != 0) {
++        (void)fprintf(stderr, "--numa must be default | interleave | node:N | local\n");
+         return -1;
+     }
+     if (c->seg_size > UINT64_MAX / c->segs) {
+@@ -341,18 +391,53 @@
+ 
+ static void *fill_worker(void *arg)
+ {
+-    fill_shared_t *fs = (fill_shared_t *)arg;
+-
++    fill_arg_t *fa = (fill_arg_t *)arg;
++    fill_shared_t *fs = fa->fs;
++
++    /* CPU affinity / NUMA policy are applied before touching any page. --fill-cpus works
++     * even on a machine without NUMA sysfs, where no node slices are built. */
++    {
++        int cpu = fs->cpu_of_thread[fa->idx];
++        int node = fs->node_of_thread[fa->idx];
++
++        if (cpu >= 0 && br_thread_set_affinity(&cpu, 1) != 0) {
++            LOGW("fill thread %u: pinning to cpu %d failed: %s", fa->idx, cpu, strerror(errno));
++            atomic_fetch_add(&fs->bind_failures, 1);
++        }
++        if (node >= 0 && br_mempolicy_set(&node, 1) != 0) {
++            LOGW("fill thread %u: binding memory to NUMA node %d failed: %s", fa->idx, node, strerror(errno));
++            atomic_fetch_add(&fs->bind_failures, 1);
++        }
++    }
+     for (;;) {
+-        uint64_t c = atomic_fetch_add_explicit(&fs->next_chunk, 1, memory_order_relaxed);
++        uint64_t c;
+         uint64_t v0;
+         uint64_t v1;
+         uint64_t v;
+         uint8_t *p;
+         size_t len;
+ 
+-        if (c >= fs->nchunks) {
+-            break;
++        if (fs->nnodes > 0) {
++            /* every node only takes work from its own slice of the pool */
++            uint32_t n;
++            int node = fs->node_of_thread[fa->idx];
++
++            for (n = 0; n < fs->nnodes && fs->node_ids[n] != node; n++) {
++                ;
++            }
++            if (n >= fs->nnodes) {
++                break;
++            }
++            c = atomic_fetch_add_explicit(&fs->chunk_next[n], 1, memory_order_relaxed);
++            if (c >= fs->chunk_hi[n] - fs->chunk_lo[n]) {
++                break; /* slice of this node is complete */
++            }
++            c += fs->chunk_lo[n];
++        } else {
++            c = atomic_fetch_add_explicit(&fs->next_chunk, 1, memory_order_relaxed);
++            if (c >= fs->nchunks) {
++                break;
++            }
+         }
+         v0 = c * fs->vpc;
+         v1 = v0 + fs->vpc;
+@@ -385,9 +470,178 @@
+     return NULL;
+ }
+ 
++/*
++ * NUMA-aware fill (--numa local / --fill-cpus): decide the cpu and the NUMA node of every
++ * fill thread and cut the pool into one contiguous slice per node, sized proportionally to
++ * the number of threads of that node. Threads then only take work from their node's slice,
++ * so every page is first-touched (allocated) by a thread running on that very node.
++ */
++static int fill_numa_plan(tgt_state_t *st, fill_shared_t *fs, uint32_t nthreads)
++{
++    int nodes[BR_MAX_NUMA_NODES];
++    int cpus[4096];
++    int *fill_cpus = NULL;
++    int *threads_of = NULL;
++    int tmin[BR_MAX_NUMA_NODES];
++    int tmax[BR_MAX_NUMA_NODES];
++    int nfill_cpus = 0;
++    int nnodes;
++    int n;
++    uint32_t i;
++    uint64_t assigned = 0;
++    bool numa_fill = numa_is_local(st->cfg.numa) || st->cfg.fill_cpus != NULL;
++
++    for (i = 0; i < nthreads; i++) {
++        fs->cpu_of_thread[i] = -1;
++        fs->node_of_thread[i] = -1;
++    }
++    if (!numa_fill) {
++        return 0;
++    }
++    if (st->cfg.fill_cpus != NULL) {
++        fill_cpus = (int *)calloc(4096, sizeof(int));
++        if (fill_cpus == NULL) {
++            goto fail;
++        }
++        nfill_cpus = br_parse_cpulist(st->cfg.fill_cpus, fill_cpus, 4096);
++        if (nfill_cpus <= 0) {
++            LOGE("bad --fill-cpus list '%s'", st->cfg.fill_cpus);
++            goto fail;
++        }
++    }
++    nnodes = br_numa_node_list(nodes, BR_MAX_NUMA_NODES);
++    for (i = 0; i < nthreads; i++) {
++        int cpu = -1;
++        int node = -1;
++
++        if (fill_cpus != NULL) {
++            cpu = fill_cpus[i % (uint32_t)nfill_cpus];
++            node = (nnodes > 0) ? br_numa_cpu_node(cpu) : -1;
++        } else if (nnodes > 0) {
++            int ncpu;
++            node = nodes[i % (uint32_t)nnodes];
++            ncpu = br_numa_node_cpulist(node, cpus, 4096);
++            if (ncpu > 0) {
++                cpu = cpus[(i / (uint32_t)nnodes) % (uint32_t)ncpu];
++            } else {
++                node = -1; /* node without cpus: leave this thread unpinned */
++            }
++        }
++        fs->cpu_of_thread[i] = cpu;
++        fs->node_of_thread[i] = node;
++    }
++    if (nnodes <= 0) {
++        LOGW("NUMA topology is not available: fill threads are %s",
++             (fill_cpus != NULL) ? "pinned, memory policy left unchanged" : "NOT pinned");
++        free(fill_cpus);
++        return 0;
++    }
++    threads_of = (int *)calloc((size_t)nnodes, sizeof(int));
++    fs->chunk_lo = (uint64_t *)calloc((size_t)nnodes, sizeof(uint64_t));
++    fs->chunk_hi = (uint64_t *)calloc((size_t)nnodes, sizeof(uint64_t));
++    fs->chunk_next = (atomic_ullong *)calloc((size_t)nnodes, sizeof(atomic_ullong));
++    if (threads_of == NULL || fs->chunk_lo == NULL || fs->chunk_hi == NULL || fs->chunk_next == NULL) {
++        goto fail;
++    }
++    for (n = 0; n < nnodes; n++) {
++        tmin[n] = INT_MAX;
++        tmax[n] = INT_MIN;
++    }
++    for (i = 0; i < nthreads; i++) {
++        int node = fs->node_of_thread[i];
++        for (n = 0; n < nnodes; n++) {
++            if (nodes[n] == node) {
++                threads_of[n]++;
++                if (fs->cpu_of_thread[i] < tmin[n]) {
++                    tmin[n] = fs->cpu_of_thread[i];
++                }
++                if (fs->cpu_of_thread[i] > tmax[n]) {
++                    tmax[n] = fs->cpu_of_thread[i];
++                }
++                break;
++            }
++        }
++    }
++    fs->nnodes = (uint32_t)nnodes;
++    (void)memcpy(fs->node_ids, nodes, sizeof(int) * (size_t)nnodes);
++    for (n = 0; n < nnodes; n++) {
++        fs->chunk_lo[n] = assigned * fs->nchunks / nthreads;
++        assigned += (uint64_t)threads_of[n];
++        fs->chunk_hi[n] = assigned * fs->nchunks / nthreads;
++    }
++    LOGI("numa-aware fill: %u thread(s) pinned over %d NUMA node(s)%s", (unsigned)nthreads, nnodes,
++         (fill_cpus != NULL) ? " (--fill-cpus)" : " (--numa local)");
++    for (n = 0; n < nnodes; n++) {
++        if (threads_of[n] == 0) {
++            LOGI("  node %d: no fill thread, gets no slice of the pool", nodes[n]);
++            continue;
++        }
++        LOGI("  node %d: %d thread(s) on cpu %d..%d, pool slice %.2f GiB (%.1f%%)", nodes[n], threads_of[n], tmin[n],
++             tmax[n],
++             (double)(fs->chunk_hi[n] - fs->chunk_lo[n]) * (double)fs->vpc * (double)fs->vsize / (double)BR_GB,
++             100.0 * (double)(fs->chunk_hi[n] - fs->chunk_lo[n]) / (double)fs->nchunks);
++    }
++    free(fill_cpus);
++    free(threads_of);
++    return 0;
++
++fail:
++    free(fill_cpus);
++    free(threads_of);
++    return -1;
++}
++
++/*
++ * Best-effort placement check: ask the kernel which NUMA node holds the pages of the pool
++ * (one page per 64 KiB is sampled) and print the share of every node.
++ */
++static void report_pool_numa(const tgt_state_t *st)
++{
++    uint64_t per_node[BR_MAX_NUMA_NODES];
++    uint64_t stride;
++    uint64_t sampled = 0;
++    char line[1024];
++    size_t off;
++    int n;
++    int i;
++
++    switch (st->cfg.huge_mode) {
++    case BR_HUGE_1G:
++        stride = BR_GB;
++        break;
++    case BR_HUGE_THP:
++    case BR_HUGE_2M:
++        stride = 2 * BR_MB;
++        break;
++    default:
++        stride = 16 * BR_PAGE; /* 64 KiB: one 4K page in 16 */
++        break;
++    }
++    (void)memset(per_node, 0, sizeof(per_node));
++    n = br_numa_page_distribution(st->base, st->total, stride, per_node, BR_MAX_NUMA_NODES);
++    if (n <= 0) {
++        LOGI("pool NUMA placement: not measurable on this kernel (move_pages refused or no page is resident)");
++        return;
++    }
++    for (i = 0; i < n; i++) {
++        sampled += per_node[i];
++    }
++    off = (size_t)snprintf(line, sizeof(line), "pool NUMA placement (%s):", st->cfg.numa);
++    for (i = 0; i < n && off < sizeof(line); i++) {
++        if (per_node[i] == 0) {
++            continue;
++        }
++        off += (size_t)snprintf(line + off, sizeof(line) - off, " node%d %.2f GiB (%.1f%%)", i,
++                                (double)per_node[i] / (double)BR_GB,
++                                (sampled > 0) ? 100.0 * (double)per_node[i] / (double)sampled : 0.0);
++    }
++    LOGI("%s", line);
++}
++
+ static int do_fill(tgt_state_t *st)
+ {
+     fill_shared_t fs;
++    fill_arg_t *args;
+     pthread_t *tids;
+     uint32_t nthreads;
+     uint32_t i;
+@@ -418,9 +672,18 @@
+     if (nthreads > fs.nchunks) {
+         nthreads = (uint32_t)fs.nchunks;
+     }
++    if (nthreads > 256) {
++        nthreads = 256; /* cpu_of_thread[] / node_of_thread[] capacity */
++    }
++    if (fill_numa_plan(st, &fs, nthreads) != 0) {
++        return -1;
++    }
+     tids = (pthread_t *)calloc(nthreads, sizeof(pthread_t));
+-    if (tids == NULL) {
++    args = (fill_arg_t *)calloc(nthreads, sizeof(fill_arg_t));
++    if (tids == NULL || args == NULL) {
+         LOGE("out of memory");
++        free(tids);
++        free(args);
+         return -1;
+     }
+     if (st->cfg.fill_mode == BR_FILL_FULL) {
+@@ -445,7 +708,9 @@
+     }
+     t0 = br_now_ns();
+     for (i = 0; i < nthreads; i++) {
+-        if (pthread_create(&tids[i], NULL, fill_worker, &fs) != 0) {
++        args[i].fs = &fs;
++        args[i].idx = i;
++        if (pthread_create(&tids[i], NULL, fill_worker, &args[i]) != 0) {
+             LOGE("pthread_create(fill) failed");
+             atomic_store(&fs.threads_done, nthreads); /* abort the progress loop */
+             nthreads = i;
+@@ -471,9 +736,24 @@
+         (void)pthread_join(tids[i], NULL);
+     }
+     free(tids);
++    free(args);
++    free(fs.chunk_lo);
++    free(fs.chunk_hi);
++    free(fs.chunk_next);
+     t1 = br_now_ns();
+     LOGI("fill done in %.1f s (%.2f GiB/s)", (double)(t1 - t0) / 1e9,
+          (double)st->total / (double)BR_GB / ((double)(t1 - t0) / 1e9));
++
++    if (fs.nnodes > 0) {
++        uint32_t failed = atomic_load(&fs.bind_failures);
++        if (failed != 0) {
++            LOGW("%u fill thread binding(s) (cpu affinity / NUMA memory policy) failed:"
++                 " part of the pool may sit on a remote node",
++                 failed);
++        } else {
++            LOGI("all fill threads pinned, memory policy bound per NUMA node");
++        }
++    }
+ 
+     if (st->cfg.lock_mem) {
+         int err = atomic_load(&fs.mlock_err);
+@@ -511,8 +791,9 @@
+     }
+     njet = req.jetty_cnt;
+     if (njet == 0 || njet > st->cfg.jettys) {
+-        LOGE("client asks for %u jettys but only %u exist; restart the target with --jettys >= client --threads",
+-             njet, st->cfg.jettys);
++    LOGE("client asks for %u jettys but only %u exist; restart the target with --jettys >= client threads x "
++         "jettys-per-thread",
++         njet, st->cfg.jettys);
+         return 0;
+     }
+ 
+@@ -673,7 +954,7 @@
+     }
+ 
+     /* ---- 1. data initialisation ---- */
+-    if (br_numa_apply(st.cfg.numa) != 0) {
++    if (!numa_is_local(st.cfg.numa) && br_numa_apply(st.cfg.numa) != 0) {
+         LOGE("numa policy '%s' failed", st.cfg.numa);
+         return EXIT_FAILURE;
+     }
+@@ -690,6 +971,7 @@
+         goto out_mem;
+     }
+     (void)br_numa_apply("default");
++    report_pool_numa(&st);
+     {
+         uint64_t rss_kb = 0;
+         uint64_t anonhuge_kb = 0;
+@@ -737,19 +1019,44 @@
+     if (st.jettys == NULL) {
+         goto out_segs;
+     }
+-    for (i = 0; i < st.cfg.jettys; i++) {
+-        if (br_jetty_create(&st.dev, &st.jettys[i], st.cfg.jfs_depth, 64, 1, false) != 0) {
+-            LOGE("jetty %u creation failed", i);
++    {
++        /* jettys are grouped: every group shares one jfce/jfc/jfr, each jetty keeps its own JFS */
++        uint32_t per = (st.cfg.jettys_per_jfc == 0) ? st.cfg.jettys : st.cfg.jettys_per_jfc;
++        uint32_t ngrp = (st.cfg.jettys + per - 1) / per;
++        uint32_t gi;
++
++        st.grps = (br_jetty_grp_t *)calloc(ngrp, sizeof(br_jetty_grp_t));
++        if (st.grps == NULL) {
+             goto out_jettys;
+         }
++        for (gi = 0; gi < ngrp; gi++) {
++            uint32_t first = gi * per;
++            uint32_t cnt = (st.cfg.jettys - first < per) ? st.cfg.jettys - first : per;
++            uint32_t jfc_depth = cnt * 64; /* 64 completions per jetty, same budget as a private JFC */
++
++            if (br_grp_open(&st.dev, &st.grps[gi], jfc_depth, 1) != 0) {
++                LOGE("jetty group %u (jfc depth %u) creation failed", gi, jfc_depth);
++                goto out_jettys;
++            }
++            st.ngrps = gi + 1;
++            for (i = first; i < first + cnt; i++) {
++                if (br_grp_add(&st.dev, &st.grps[gi], &st.jettys[i], st.cfg.jfs_depth, false) != 0) {
++                    LOGE("jetty %u (group %u) creation failed", i, gi);
++                    goto out_jettys;
++                }
++                st.njettys = i + 1;
++            }
++        }
++        LOGI("%u jetty(s) in %u jfc group(s): %u jetty(s) per jfce/jfc/jfr, jfs depth %u each", st.cfg.jettys, ngrp,
++             per, st.cfg.jfs_depth);
+     }
+     st.listen_fd = br_tcp_listen(st.cfg.port);
+     if (st.listen_fd < 0) {
+         LOGE("listen on port %u failed: %s", (unsigned)st.cfg.port, strerror(errno));
+         goto out_jettys;
+     }
+-    (void)fprintf(stderr, "%s port=%u segs=%u jettys=%u\n", MARK_READY, (unsigned)st.cfg.port, st.cfg.segs,
+-                  st.cfg.jettys);
++    (void)fprintf(stderr, "%s port=%u segs=%u jettys=%u jfc_groups=%u\n", MARK_READY, (unsigned)st.cfg.port,
++                  st.cfg.segs, st.cfg.jettys, st.ngrps);
+     (void)fflush(stderr);
+ 
+     while (!g_term) {
+@@ -778,9 +1085,13 @@
+     if (st.listen_fd >= 0) {
+         (void)close(st.listen_fd);
+     }
+-    for (i = 0; i < st.cfg.jettys; i++) {
++    for (i = 0; i < st.njettys; i++) {
+         br_jetty_destroy(&st.dev, &st.jettys[i]);
+     }
++    for (i = 0; i < st.ngrps; i++) {
++        br_grp_close(&st.dev, &st.grps[i]); /* after the jettys of the group */
++    }
++    free(st.grps);
+     free(st.jettys);
+ out_segs:
+     for (i = 0; i < st.cfg.segs; i++) {
+--- /dev/null
++++ b/tools/Dockerfile.mock
+@@ -0,0 +1,15 @@
++# Minimal, network-free image for running the URMA batch-read mock tests.
++#
++# Build with tools/build_mock_image.sh from the workspace root:
++#   docker build -f urma_batch_read_perf/tools/Dockerfile.mock \
++#     -t urma-br-perf-mock:local ..
++#
++# The binaries are statically linked for x86_64-linux-musl, so no base image,
++# shell or shared libraries are needed. This avoids any registry/network step.
++FROM scratch
++
++COPY .tools/static/urma_br_target /test/urma_br_target
++COPY .tools/static/urma_br_client /test/urma_br_client
++COPY .tools/static/selftest       /test/selftest
++
++ENTRYPOINT ["/test/selftest"]
+--- /dev/null
++++ b/tools/build_mock_image.sh
+@@ -0,0 +1,55 @@
++#!/usr/bin/env bash
++# build_mock_image.sh - create a network-free Docker image with the mock binaries.
++#
++# Why: this machine has a working Docker engine but no reachable registry/base image,
++# and no native gcc. Zig cross-compiles static x86_64-linux-musl binaries; the image
++# is built FROM scratch, so `docker build` needs no download at all.
++#
++# Usage:
++#   ./tools/build_mock_image.sh
++#   ZIG=/path/to/zig URMA_INC=/path/to/umdk/include IMAGE=my-tag:local ./tools/build_mock_image.sh
++set -euo pipefail
++
++TOOLS=$(cd "$(dirname "$0")" && pwd)
++PROJ=$(cd "$TOOLS/.." && pwd)
++CTX=$(cd "$PROJ/.." && pwd)
++# Git Bash mounts are /c/... but the Docker CLI expects C:/...
++CTX_WIN=$(cd "$CTX" && pwd -W 2>/dev/null || echo "$CTX")
++TOOLS_WIN=$(cd "$TOOLS" && pwd -W 2>/dev/null || echo "$TOOLS")
++STATIC="$CTX/.tools/static"
++IMAGE=${IMAGE:-urma-br-perf-mock:local}
++URMA_INC=${URMA_INC:-D:/code/coding_is_art/umdk/src/urma/lib/urma/core/include}
++
++ZIG=${ZIG:-$CTX/.tools/py/ziglang/zig.exe}
++if [ ! -x "$ZIG" ]; then
++    ZIG=$(command -v zig || true)
++fi
++[ -n "$ZIG" ] && [ -x "$ZIG" ] || { echo "ERROR: zig not found; set ZIG=/path/to/zig" >&2; exit 1; }
++[ -f "$URMA_INC/urma_api.h" ] || { echo "ERROR: urma_api.h not found in URMA_INC=$URMA_INC" >&2; exit 1; }
++
++mkdir -p "$STATIC"
++CFLAGS=(-target x86_64-linux-musl -static -O2 -std=gnu11 -Wall -Wextra -Werror -D_GNU_SOURCE -pthread
++        -I"$URMA_INC" -Isrc)
++cd "$PROJ"
++
++for f in br_util br_urma urma_br_client urma_br_target br_selftest; do
++    echo "compile src/$f.c"
++    "$ZIG" cc "${CFLAGS[@]}" -c "src/$f.c" -o "$STATIC/$f.o"
++done
++echo "compile tools/mock_urma.c"
++"$ZIG" cc "${CFLAGS[@]}" -c tools/mock_urma.c -o "$STATIC/mock_urma.o"
++
++echo "link mock binaries"
++"$ZIG" cc -target x86_64-linux-musl -static -pthread \
++    "$STATIC/br_util.o" "$STATIC/br_urma.o" "$STATIC/urma_br_client.o" "$STATIC/mock_urma.o" \
++    -lm -o "$STATIC/urma_br_client"
++"$ZIG" cc -target x86_64-linux-musl -static -pthread \
++    "$STATIC/br_util.o" "$STATIC/br_urma.o" "$STATIC/urma_br_target.o" "$STATIC/mock_urma.o" \
++    -lm -o "$STATIC/urma_br_target"
++"$ZIG" cc -target x86_64-linux-musl -static -pthread \
++    "$STATIC/br_selftest.o" "$STATIC/br_util.o" -lm -o "$STATIC/selftest"
++chmod +x "$STATIC/urma_br_client" "$STATIC/urma_br_target" "$STATIC/selftest"
++
++echo "build Docker image $IMAGE (FROM scratch, no network)"
++MSYS_NO_PATHCONV=1 docker build -f "$TOOLS_WIN/Dockerfile.mock" -t "$IMAGE" "$CTX_WIN"
++echo "image ready: $IMAGE"
+--- a/tools/mock_smoke_test.sh
++++ b/tools/mock_smoke_test.sh
+@@ -72,6 +72,8 @@
+ run_case open_loop_50k      -T 2 -q 8 -R 50000 -D 2 -w 1 --verify 8
+ run_case hot_1seg_pinned    -T 2 -q 4 -H 1 -D 1 -w 0 --cpus 0-3 --verify 4
+ run_case no_precheck        -T 4 -q 2 -D 1 -w 0 --no-precheck --verify 0
++run_case multi_jetty_shared -T 2 --jettys-per-thread 2 -q 4 -D 1 -w 0 --cpus 0-3 --numa auto --verify 8
++run_case multi_jetty_private -T 2 --jettys-per-thread 2 -q 4 -D 1 -w 0 --no-share-jfc --numa interleave --verify 8
+ 
+ echo "== artefacts"
+ head -n 2 "$WORK/r.csv"
+--- a/tools/mock_urma.c
++++ b/tools/mock_urma.c
+@@ -64,6 +64,7 @@
+     uint64_t ready_ns;
+     uint64_t user_ctx;
+     uint32_t wr_cnt;
++    uint32_t jetty; /* handle of the jetty whose WRs this CR accounts for (JFC may be shared) */
+     urma_cr_status_t status;
+ } mock_cr_t;
+ 
+@@ -75,7 +76,7 @@
+     uint32_t depth;
+     uint32_t head;
+     uint32_t count;
+-    mock_jetty_t *owner; /* jetty whose SQ is drained by the CRs of this JFC */
++    uint32_t nsharers; /* jettys whose JFS report to this JFC */
+     pthread_mutex_t mu;
+ } mock_jfc_t;
+ 
+@@ -93,9 +94,9 @@
+ } mock_tseg_t;
+ 
+ static urma_device_t g_dev;
+-static uint32_t g_next_jetty_id = 1;
+-static uint32_t g_next_uasid = 0x5150;
+-static uint32_t g_next_token_id = 0x100;
++static atomic_uint g_next_jetty_id = 1;
++static atomic_uint g_next_uasid = 0x5150;
++static atomic_uint g_next_token_id = 0x100;
+ static mock_jfc_t *g_jfcs[MOCK_MAX_JFC];
+ static mock_jetty_t *g_jettys[MOCK_MAX_JETTY];
+ static mock_tseg_t g_tsegs[MOCK_MAX_TSEG];
+@@ -563,7 +564,9 @@
+     jetty->jetty_id.eid = ctx->eid;
+     m->pub = jetty;
+     m->jfc = g_jfcs[cfg->jfs_cfg.jfc->handle];
+-    m->jfc->owner = m;
++    (void)pthread_mutex_lock(&m->jfc->mu);
++    m->jfc->nsharers++;
++    (void)pthread_mutex_unlock(&m->jfc->mu);
+     (void)pthread_mutex_init(&m->mu, NULL);
+     (void)pthread_mutex_lock(&g_mu);
+     if (g_njettys < MOCK_MAX_JETTY) {
+@@ -781,6 +784,7 @@
+             cr->ready_ns = now + mock_latency_ns();
+             cr->user_ctx = w->user_ctx;
+             cr->wr_cnt = since_cr;
++            cr->jetty = jetty->handle;
+             cr->status = status;
+             jfc->count++;
+             since_cr = 0;
+@@ -804,7 +808,6 @@
+ int urma_poll_jfc(urma_jfc_t *jfc, int cr_cnt, urma_cr_t *cr)
+ {
+     mock_jfc_t *m;
+-    uint32_t done = 0;
+     int n = 0;
+     uint64_t now = br_now_ns();
+ 
+@@ -812,23 +815,45 @@
+         return -1;
+     }
+     m = g_jfcs[jfc->handle];
+-    (void)pthread_mutex_lock(&m->mu);
+-    while (m->count > 0 && n < cr_cnt && m->ring[m->head].ready_ns <= now) {
+-        mock_cr_t *src = &m->ring[m->head];
+-        (void)memset(&cr[n], 0, sizeof(cr[n]));
+-        cr[n].status = src->status;
+-        cr[n].user_ctx = src->user_ctx;
+-        cr[n].completion_len = 0;
+-        done += src->wr_cnt;
+-        m->head = (m->head + 1) % m->depth;
+-        m->count--;
+-        n++;
+-    }
+-    (void)pthread_mutex_unlock(&m->mu);
+-    if (done > 0 && m->owner != NULL) {
+-        (void)pthread_mutex_lock(&m->owner->mu);
+-        m->owner->inflight = (m->owner->inflight >= done) ? m->owner->inflight - done : 0;
+-        (void)pthread_mutex_unlock(&m->owner->mu);
++    for (;;) {
++        /* take at most 16 CRs per round (same bound as real RDMA devices) */
++        urma_cr_t out[16];
++        uint32_t wr[16];
++        uint32_t jh[16];
++        int taken = 0;
++        int i;
++
++        (void)pthread_mutex_lock(&m->mu);
++        while (m->count > 0 && taken < 16 && n + taken < cr_cnt && m->ring[m->head].ready_ns <= now) {
++            mock_cr_t *src = &m->ring[m->head];
++            (void)memset(&out[taken], 0, sizeof(out[taken]));
++            out[taken].status = src->status;
++            out[taken].user_ctx = src->user_ctx;
++            out[taken].completion_len = 0;
++            wr[taken] = src->wr_cnt;
++            jh[taken] = src->jetty;
++            m->head = (m->head + 1) % m->depth;
++            m->count--;
++            taken++;
++        }
++        (void)pthread_mutex_unlock(&m->mu);
++        if (taken == 0) {
++            break;
++        }
++        /* JFC may be shared: give the WRs back to the jetty that posted them */
++        for (i = 0; i < taken; i++) {
++            mock_jetty_t *jm = g_jettys[jh[i]];
++            if (jm != NULL) {
++                (void)pthread_mutex_lock(&jm->mu);
++                jm->inflight = (jm->inflight >= wr[i]) ? jm->inflight - wr[i] : 0;
++                (void)pthread_mutex_unlock(&jm->mu);
++            }
++            cr[n + i] = out[i];
++        }
++        n += taken;
++        if (taken < 16 || n >= cr_cnt) {
++            break;
++        }
+     }
+     return n;
+ }

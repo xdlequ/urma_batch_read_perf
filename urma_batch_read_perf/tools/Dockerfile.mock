@@ -1,0 +1,15 @@
+# Minimal, network-free image for running the URMA batch-read mock tests.
+#
+# Build with tools/build_mock_image.sh from the workspace root:
+#   docker build -f urma_batch_read_perf/tools/Dockerfile.mock \
+#     -t urma-br-perf-mock:local ..
+#
+# The binaries are statically linked for x86_64-linux-musl, so no base image,
+# shell or shared libraries are needed. This avoids any registry/network step.
+FROM scratch
+
+COPY .tools/static/urma_br_target /test/urma_br_target
+COPY .tools/static/urma_br_client /test/urma_br_client
+COPY .tools/static/selftest       /test/selftest
+
+ENTRYPOINT ["/test/selftest"]
